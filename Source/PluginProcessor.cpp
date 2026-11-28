@@ -7,11 +7,12 @@ SoloProcessor::SoloProcessor()
       apvts (*this, &undo, "SOLO", params::layout())
 {
     auto raw = [this] (const juce::String& id) { return apvts.getRawParameterValue (id); };
-    pMix = raw (params::mix); pBypass = raw (params::bypass); pOs = raw (params::oversampling);
-    pAtk = raw (params::attack); pRel = raw (params::release); pOut = raw (params::output);
-    for (int i = 0; i < 3; ++i) pX[i] = raw (params::xover[i]);
-    for (int b = 0; b < 4; ++b) { pThr[b] = raw (params::thresh[b]); pGain[b] = raw (params::gain[b]); pSolo[b] = raw (params::solo[b]); }
-    apvts.state.setProperty ("preset", "INIT", nullptr);   // l'état de départ : les valeurs par défaut
+    using namespace params;
+    pAmount = raw (amount); pAtk = raw (attack); pRel = raw (release); pFrom = raw (from); pTo = raw (to); pCal = raw (squashCal);
+    pIn = raw (input); pTrim = raw (wetTrim); pMix = raw (mix); pOut = raw (output); pLink = raw (link); pQuality = raw (quality);
+    pStereo = raw (stereo); pDelta = raw (delta); pBypass = raw (bypass); pListen = raw (listen);
+    for (int k = 0; k < 4; ++k) { pLvl[k] = raw (toneLevel[k]); pHz[k] = raw (toneFreq[k]); pOn[k] = raw (toneOn[k]); }
+    apvts.state.setProperty ("preset", "INIT", nullptr);
     startTimerHz (10);
 }
 
@@ -25,8 +26,8 @@ bool SoloProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 
 void SoloProcessor::configure()
 {
-    osOrder = juce::roundToInt (pOs->load());
-    engine.prepare (rate, osOrder, std::max (1, getMainBusNumOutputChannels()));
+    qualityNow = juce::roundToInt (pQuality->load());
+    engine.prepare (rate, qualityNow, std::max (1, getMainBusNumOutputChannels()));
     setLatencySamples (engine.getLatency());
 }
 
@@ -40,36 +41,63 @@ void SoloProcessor::prepareToPlay (double sampleRate, int)
     ready.store (true);
 }
 
-// OVERSAMPLING a changé : le moteur est refait ici (fil des messages), audio suspendu le temps du changement
+// QUALITY a changé : le moteur est refait ici (fil des messages), audio suspendu le temps du changement
 void SoloProcessor::timerCallback()
 {
-    if (! ready.load() || juce::roundToInt (pOs->load()) == osOrder) return;
+    if (! ready.load() || juce::roundToInt (pQuality->load()) == qualityNow) return;
     suspendProcessing (true);
     configure();
     suspendProcessing (false);
 }
 
-solo::Params SoloProcessor::read() const
+void SoloProcessor::setParam (const juce::String& id, float v)
 {
-    solo::Params p;
-    for (int i = 0; i < 3; ++i) p.xover[(size_t) i] = pX[i]->load();
-    for (int b = 0; b < 4; ++b)
+    if (auto* p = apvts.getParameter (id))
     {
-        p.thresh[(size_t) b] = pThr[b]->load();
-        p.gain[(size_t) b] = pGain[b]->load();
-        p.solo[(size_t) b] = pSolo[b]->load() > 0.5f;
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (p->convertTo0to1 (v));
+        p->endChangeGesture();
     }
-    p.attack = pAtk->load(); p.release = pRel->load(); p.output = pOut->load();
-    p.mix = pMix->load() / 100.0f;
-    p.bypass = pBypass->load() > 0.5f;
-    return p;
+}
+
+// WET TRIM « SET » : le son traité au niveau moyen de l'entrée (on compare une couleur, pas un volume)
+void SoloProcessor::autoWetTrim()
+{
+    const float in = engine.inputLevelDb(), wet = engine.wetLevelDb();
+    if (in < -80.0f || wet < -80.0f) return;
+    undo.beginNewTransaction();
+    setParam (params::wetTrim, juce::jlimit (-24.0f, 24.0f, pTrim->load() + (in - wet)));
+}
+
+// SQUASH CAL « SET » : la sensibilité du squash calée sur le niveau d'entrée (référence -18 dB)
+void SoloProcessor::autoSquashCal()
+{
+    const float in = engine.inputLevelDb();
+    if (in < -80.0f) return;
+    undo.beginNewTransaction();
+    setParam (params::squashCal, juce::jlimit (-24.0f, 24.0f, -18.0f - in));
+}
+
+aether::Settings SoloProcessor::read() const
+{
+    aether::Settings s;
+    s.amount = pAmount->load();
+    for (int k = 0; k < 4; ++k) { s.tones[k].level = pLvl[k]->load(); s.tones[k].hz = pHz[k]->load(); s.tones[k].on = pOn[k]->load() > 0.5f; }
+    s.attack = pAtk->load(); s.release = pRel->load();
+    s.from = pFrom->load(); s.to = pTo->load();
+    s.squashCal = pCal->load(); s.inputDb = pIn->load(); s.wetTrimDb = pTrim->load();
+    s.mix = pMix->load() / 100.0f; s.outputDb = pOut->load(); s.link = pLink->load() / 100.0f;
+    s.stereo = juce::roundToInt (pStereo->load());
+    s.delta = pDelta->load() > 0.5f;
+    s.listen = juce::roundToInt (pListen->load()) - 1;
+    s.bypass = pBypass->load() > 0.5f;
+    return s;
 }
 
 void SoloProcessor::process (juce::AudioBuffer<float>& buffer, bool bypassed)
 {
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples(), ch = std::min (2, getMainBusNumOutputChannels());
-    // un hôte envoie parfois des NaN / inf : ils ne doivent jamais entrer dans les mémoires des filtres
     for (int c = 0; c < ch; ++c)
     {
         auto* s = buffer.getWritePointer (c);
@@ -77,10 +105,10 @@ void SoloProcessor::process (juce::AudioBuffer<float>& buffer, bool bypassed)
             if (! std::isfinite (s[i])) s[i] = 0.0f;
     }
     for (int c = ch; c < buffer.getNumChannels(); ++c) buffer.clear (c, 0, n);
-    auto p = read();
-    if (bypassed) p.bypass = true;
+    auto s = read();
+    if (bypassed) s.bypass = true;
     juce::AudioBuffer<float> main (buffer.getArrayOfWritePointers(), ch, n);
-    engine.process (main, p);
+    engine.process (main, s, display);
 #if SOLO_LICENCE
     license.process (main, getSampleRate(), isNonRealtime());
 #endif
@@ -92,7 +120,7 @@ void SoloProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce
 void SoloProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     auto state = apvts.copyState();
-    presets.writeState (state);   // le côté A/B écouté, et l'autre
+    presets.writeState (state);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, dest);
 }
 

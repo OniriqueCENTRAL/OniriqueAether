@@ -8,7 +8,7 @@
 //  5/6. DYNAMIC COMPRESSION + SQUASH : la partie dépendante du niveau (AMOUNT au-dessus de 7).
 //  Bande par bande, un seuil posé sur la FORME de la cible, à un niveau de référence (-34 dB par bande, soit environ
 //  -18 LUFS de programme) décalé par SQUASH CAL :
-//   - au-dessus du seuil : compression DESCENDANTE (jusqu'à 8:1 à AMOUNT 10) ;
+//   - au-dessus du seuil : compression DESCENDANTE (jusqu'à 10:1 à AMOUNT 10) ;
 //   - en dessous : compression ASCENDANTE (les détails remontent, jusqu'à +12 dB), jamais à plus de 36 dB sous le seuil
 //     (le bruit de fond ne remonte pas).
 //  Les seuils suivent l'oreille : plus bas et genou plus doux là où elle est sensible (2–5 kHz), plus hauts et genou
@@ -21,7 +21,7 @@ class SquashEngine
 {
 public:
     /** fast : enveloppe rapide (dB) ; target, weight : la cible ; q : part de squash 0..1 ; calDb : SQUASH CAL */
-    void compute (const std::array<float, kBands>& fast, const std::array<float, kBands>& target,
+    void compute (const std::array<float, kBands>& fast, const std::array<float, kBands>& slow, const std::array<float, kBands>& target,
                   const std::array<float, kBands>& weight, float q, float calDb) noexcept
     {
         meter = 0.0f;
@@ -30,7 +30,9 @@ public:
         double num = 0, den = 0;
         for (int b = 0; b < kBands; ++b) { num += (double) weight[(size_t) b] * target[(size_t) b]; den += weight[(size_t) b]; }
         const float mean = den > 0 ? (float) (num / den) : 0.0f;
-        const float ratio = 1.0f + 7.0f * q, up = 1.0f + 3.0f * q;
+        const float ratio = 1.0f + 9.0f * q, up = 1.0f + 4.0f * q;
+        float top = -200.0f;
+        for (auto v : slow) top = std::max (top, v);
         double mSum = 0, mW = 0;
         for (int b = 0; b < kBands; ++b)
         {
@@ -47,12 +49,17 @@ public:
             if (x < knee * 0.5f && x > -36.0f)   // ascendante, sauf dans le bruit de fond
             {
                 const float under = x > -knee * 0.5f ? (knee * 0.5f - x) * (knee * 0.5f - x) / (2.0f * knee) : -x;
-                g += std::min (12.0f, (1.0f - 1.0f / up) * under) * std::clamp ((x + 36.0f) / 8.0f, 0.0f, 1.0f);
+                g += std::min (12.0f, (1.0f - 1.0f / up) * under) * std::clamp ((x + 36.0f) / 8.0f, 0.0f, 1.0f)
+                     * std::clamp ((slow[(size_t) b] - (top - 42.0f)) / 10.0f, 0.0f, 1.0f);   // jamais dans une bande presque vide
             }
             gain[(size_t) b] = q * std::clamp (g, -18.0f, 12.0f);
             mSum += (double) weight[(size_t) b] * std::abs (gain[(size_t) b]); mW += weight[(size_t) b];
         }
         meter = mW > 0 ? (float) (mSum / mW) : 0.0f;
+        // lissage sur trois bandes : le squash suit des formes, pas des cases
+        auto g0 = gain;
+        for (int b = 0; b < kBands; ++b)
+            gain[(size_t) b] = 0.25f * g0[(size_t) std::max (0, b - 1)] + 0.5f * g0[(size_t) b] + 0.25f * g0[(size_t) std::min (kBands - 1, b + 1)];
     }
 
     std::array<float, kBands> gain {};

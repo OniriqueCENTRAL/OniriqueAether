@@ -3,18 +3,18 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Params.h"
 #include "Presets.h"
-#include "dsp/SoloEngine.h"
+#include "dsp/AetherEngine.h"
 #if SOLO_LICENCE
  #include "License/LicenseGuard.h"
 #endif
 
-#define SOLO_NAME "ONIRIQUE MULTI-B"
-#define SOLO_SLUG "onirique-multi-b"
+#define SOLO_NAME "ONIRIQUE AETHER"
+#define SOLO_SLUG "onirique-aether"
 
 //==============================================================================
-//  ONIRIQUE MULTI-B : le processeur. Mono ou stéréo. La latence déclarée est celle du suréchantillonnage en service ; quand
-//  OVERSAMPLING change, le moteur est refait sur le fil des messages (audio suspendu le temps du changement) et la nouvelle
-//  latence est déclarée au DAW.
+//  ONIRIQUE AETHER : le processeur. Mono ou stéréo. La latence déclarée est celle du mode QUALITY en service (NORMAL,
+//  HIGH, ou 0 en LOW LATENCY) ; quand QUALITY change, le moteur est refait sur le fil des messages (audio suspendu le
+//  temps du changement) et la nouvelle latence est déclarée au DAW.
 //==============================================================================
 class SoloProcessor : public juce::AudioProcessor, private juce::Timer
 {
@@ -46,15 +46,17 @@ public:
     void getStateInformation (juce::MemoryBlock&) override;
     void setStateInformation (const void*, int) override;
 
-    // pour l'interface
-    float getReductionDb() const noexcept { return engine.getReductionDb(); }
-    const onirique::MultibandOpto::Meter& getMeter() const noexcept { return engine.getMeter(); }
-    void readOutput (float* dest, int n) const noexcept { engine.readTap (dest, n); }
+    // les calibrages automatiques (boutons SET), fil des messages
+    void autoWetTrim();
+    void autoSquashCal();
+
+    aether::Display display;
     double sampleRate() const noexcept { return rate > 0.0 ? rate : 48000.0; }
+    int latencySamples() const noexcept { return engine.getLatency(); }
 
     juce::UndoManager undo { 30000, 60 };
     juce::AudioProcessorValueTreeState apvts;
-    onirique::PresetBank presets { apvts, "MULTI-B", solopresets::stockPresets(), solopresets::tagNames(), params::notStored() };
+    onirique::PresetBank presets { apvts, "AETHER", solopresets::stockPresets(), solopresets::tagNames(), params::notStored() };
 #if SOLO_LICENCE
     onirique::license::Guard license { SOLO_SLUG };
 #endif
@@ -62,15 +64,18 @@ public:
 private:
     void process (juce::AudioBuffer<float>&, bool bypassed);
     void timerCallback() override;
-    solo::Params read() const;
+    aether::Settings read() const;
     void configure();
+    void setParam (const juce::String& id, float v);
 
-    solo::Engine engine;
+    aether::Engine engine;
     double rate = 0.0;
-    int osOrder = -1;
+    int qualityNow = -1;
     std::atomic<bool> ready { false };
-    std::atomic<float> *pMix = nullptr, *pBypass = nullptr, *pOs = nullptr, *pAtk = nullptr, *pRel = nullptr, *pOut = nullptr;
-    std::atomic<float> *pX[3] {}, *pThr[4] {}, *pGain[4] {}, *pSolo[4] {};
+    std::atomic<float> *pAmount = nullptr, *pAtk = nullptr, *pRel = nullptr, *pFrom = nullptr, *pTo = nullptr, *pCal = nullptr, *pIn = nullptr,
+                       *pTrim = nullptr, *pMix = nullptr, *pOut = nullptr, *pLink = nullptr, *pQuality = nullptr, *pStereo = nullptr,
+                       *pDelta = nullptr, *pBypass = nullptr, *pListen = nullptr;
+    std::atomic<float> *pLvl[4] {}, *pHz[4] {}, *pOn[4] {};
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SoloProcessor)
 };

@@ -42,6 +42,7 @@ struct Settings
     float from = 20.0f, to = 20000.0f;
     float squashCal = 0.0f, inputDb = 0.0f, wetTrimDb = 0.0f, mix = 1.0f, outputDb = 0.0f, link = 0.5f;
     int stereo = linked;
+    int listen = -1;                         // écoute de la zone d'un contrôle de ton (0..3), -1 : non
     bool delta = false, bypass = false;
 };
 
@@ -81,6 +82,9 @@ public:
             gainS[c].fill (0.0f);
             eq[c].prepare (fs);
         }
+        for (auto& v : binsIn) v = 0;
+        for (int k = 1; k <= N / 2; ++k) { const int b = binBand (k); if (b >= 0) ++binsIn[b]; }
+        for (auto& v : psd) v.assign ((size_t) N / 2 + 1, 0.0);
         binPos.assign ((size_t) N / 2 + 1, 0.0f);
         for (int k = 0; k <= N / 2; ++k) binPos[(size_t) k] = juce::jlimit (0.0f, (float) (kBands - 1), bandPos ((float) k * (float) fs / (float) N));
         pos = N - hop; dryPos = 0;
@@ -111,6 +115,22 @@ public:
         const float inT = dbToGain (s.inputDb), trimT = dbToGain (s.wetTrimDb), outT = dbToGain (s.outputDb);
         const float mixT = juce::jlimit (0.0f, 1.0f, s.mix), byT = s.bypass ? 1.0f : 0.0f, deltaT = s.delta ? 1.0f : 0.0f;
         if (first) { inS = inT; trimS = trimT; outS = outT; mixS = mixT; byS = byT; deltaS = deltaT; first = false; }
+        // écoute de bande : le son traité, réduit à la zone que le contrôle de ton touche le plus (passe-bas pour LOW,
+        // passe-haut pour HIGH, passe-bande pour les médiums), deux étages
+        const int lis = s.listen >= 0 && s.listen < 4 ? s.listen : -1;
+        const float lisHz = lis >= 0 ? s.tones[lis].hz : 0.0f;
+        if (lis != listenNow || std::abs (lisHz - listenHz) > 0.5f)
+        {
+            listenNow = lis; listenHz = lisHz;
+            if (lis >= 0)
+            {
+                const double f = juce::jlimit (30.0, fs * 0.45, (double) lisHz);
+                const auto c = lis == 0 ? onirique::BiquadCoeffs::lowpass (fs, std::min (fs * 0.45, f * 1.6), 0.707)
+                             : lis == 3 ? onirique::BiquadCoeffs::highpass (fs, f / 1.6, 0.707)
+                                        : onirique::BiquadCoeffs::bandpass (fs, f, 0.9);
+                for (auto& b : lisF) b.setCoeffs (c);
+            }
+        }
 
         for (int i = 0; i < n; ++i)
         {
@@ -145,6 +165,7 @@ public:
             const float dgl = dl * inS, dgr = dr * inS;
             const float tl = wl + deltaS * (wl - dgl - wl), tr = wr + deltaS * (wr - dgr - wr);
             float ol = dl + mixS * (tl - dl), orr = dr + mixS * (tr - dr);
+            if (listenNow >= 0) { ol = lisF[1].process (lisF[0].process (tl, 0), 0); orr = lisF[1].process (lisF[0].process (tr, 1), 1); }
             ol *= outS; orr *= outS;
             ol += byS * (dl - ol); orr += byS * (dr - orr);
             L[i] = sanitize (ol);
@@ -173,12 +194,23 @@ private:
             for (int i = 0; i < N; ++i) w[(size_t) i] = inBuf[c][(size_t) i] * win[(size_t) i];
             std::fill (w.begin() + N, w.end(), 0.0f);
             fft->performRealOnlyForwardTransform (w.data(), true);
+            auto& ps = psd[(size_t) c];
+            for (int k = 0; k <= N / 2; ++k) ps[(size_t) k] = (double) w[(size_t) (2 * k)] * w[(size_t) (2 * k)] + (double) w[(size_t) (2 * k + 1)] * w[(size_t) (2 * k + 1)];
             for (int k = 1; k <= N / 2; ++k)
             {
-                const double p2 = (double) w[(size_t) (2 * k)] * w[(size_t) (2 * k)] + (double) w[(size_t) (2 * k + 1)] * w[(size_t) (2 * k + 1)];
                 const int b = binBand (k);
-                if (b >= 0) pw[(size_t) c][(size_t) b] += p2;
+                if (b >= 0 && binsIn[b] >= 2) pw[(size_t) c][(size_t) b] += ps[(size_t) k];
             }
+            // une bande trop étroite pour la FFT (le grave) : la densité interpolée à son centre × sa largeur en cases
+            for (int b = 0; b < kBands; ++b)
+                if (binsIn[b] < 2)
+                {
+                    const double kc = (double) bandHz (b) * N / fs;
+                    const int k0 = juce::jlimit (1, N / 2 - 1, (int) std::floor (kc));
+                    const double f = juce::jlimit (0.0, 1.0, kc - k0);
+                    const double width = (double) (bandEdgeHz (b + 1) - bandEdgeHz (b)) * N / fs;
+                    pw[(size_t) c][(size_t) b] = (ps[(size_t) k0] + f * (ps[(size_t) k0 + 1] - ps[(size_t) k0])) * std::max (0.25, width);
+                }
         }
         // zone traitée (FROM - TO) : fondu d'une demi-octave vers l'intérieur
         std::array<float, kBands> wz {};
@@ -211,7 +243,7 @@ private:
             an.updatePower (p);
             target[g].compute (an.slow, wz, settings.tones);
             correction[g].compute (an.fast, an.slow, target[g].target, target[g].weight, a01);
-            squash[g].compute (an.fast, target[g].target, target[g].weight, sq, settings.squashCal);
+            squash[g].compute (an.fast, an.slow, target[g].target, target[g].weight, sq, settings.squashCal);
             meter = std::max (meter, squash[g].meter);
             for (int b = 0; b < kBands; ++b)
             {
@@ -272,6 +304,8 @@ private:
     int q = normal, nch = 2, N = 1024, hop = 256, order = 10, latency = 1024, pos = 768, dryPos = 0;
     std::unique_ptr<juce::dsp::FFT> fft;
     std::vector<float> win, binPos;
+    std::array<std::vector<double>, 2> psd;
+    int binsIn[kBands] {};
     std::vector<float> inBuf[2], ola[2], outHop[2], dry[2];
     std::array<std::vector<float>, 2> work;
     SpectralAnalysis analysis[2];
@@ -284,6 +318,9 @@ private:
     float frameSec = 0.005f, smoothA = 0.001f, lvlA = 0.0001f;
     float inS = 1, trimS = 1, outS = 1, mixS = 1, byS = 0, deltaS = 0;
     double inMs = 1e-8, wetMs = 1e-8;
+    onirique::Biquad lisF[2];
+    int listenNow = -1;
+    float listenHz = 0.0f;
     bool first = true;
 };
 } // namespace aether

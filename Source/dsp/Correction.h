@@ -43,8 +43,12 @@ public:
             const float dev = d[(size_t) b] - mean;
             float cut = dev > 0.75f ? -(dev - 0.75f) : 0.0f;
             float boost = dev < -0.75f ? (-dev - 0.75f) : 0.0f;
-            // présence de la bande (pas de boost du vide)
-            boost *= std::clamp ((slow[(size_t) b] - (top - 48.0f)) / 12.0f, 0.0f, 1.0f);
+            // un manque modéré est un manque de ton ; un très grand écart, c'est une zone absente du son : on n'y touche pas
+            if (boost > 10.0f) boost = std::max (0.0f, 10.0f - (boost - 10.0f));
+            // présence de la bande : rien à booster ni à couper dans le vide
+            const float present = std::clamp ((slow[(size_t) b] - (top - 48.0f)) / 12.0f, 0.0f, 1.0f);
+            boost *= present;
+            cut *= std::clamp ((slow[(size_t) b] - (top - 60.0f)) / 12.0f, 0.0f, 1.0f);
             // crête rapide dans l'aigu : sifflante ou attaque
             if (hz > 3000.0f)
             {
@@ -53,22 +57,22 @@ public:
                 boost *= 1.0f - k;
                 cut *= 1.0f + 0.6f * k;
             }
-            if (hz < 160.0f) { boost = std::min (boost, 4.0f); cut *= 1.2f; }
+            if (hz < 160.0f) { boost = std::min (boost, 4.0f) * std::clamp ((slow[(size_t) b] - (top - 30.0f)) / 10.0f, 0.0f, 1.0f); cut *= 1.2f; }
             if (hz > 2000.0f && hz < 5000.0f) boost = std::min (boost, 5.0f);
             // résonance : la bande dépasse ses voisines (±2) de plus de 2 dB
             const float l = fast[(size_t) std::max (0, b - 2)], r = fast[(size_t) std::min (kBands - 1, b + 2)];
-            const float res = std::max (0.0f, fast[(size_t) b] - 0.5f * (l + r) - 2.0f);
+            const float res = std::min (10.0f, std::max (0.0f, fast[(size_t) b] - 0.5f * (l + r) - 2.0f)) * present;
             g[(size_t) b] = A * (cut + boost - 0.5f * res);
         }
         // sonie neutre : la correction est recentrée (70 %) sur sa moyenne pondérée par l'oreille et la présence
         double gn = 0, gd = 0;
         for (int b = 0; b < kBands; ++b) { gn += (double) weight[(size_t) b] * g[(size_t) b]; gd += weight[(size_t) b]; }
         const float gm = gd > 0 ? 0.7f * (float) (gn / gd) : 0.0f;
-        for (auto& v : g) v -= gm;
+        for (int b = 0; b < kBands; ++b) g[(size_t) b] -= gm * std::clamp ((slow[(size_t) b] - (top - 48.0f)) / 12.0f, 0.0f, 1.0f);   // jamais dans le vide
         for (int b = 0; b < kBands; ++b)
         {
-            const float l = g[(size_t) std::max (0, b - 1)], c = g[(size_t) b], r = g[(size_t) std::min (kBands - 1, b + 1)];
-            gain[(size_t) b] = std::clamp (0.2f * l + 0.6f * c + 0.2f * r, -15.0f, 10.0f);
+            auto at = [&g] (int i) { return g[(size_t) std::clamp (i, 0, kBands - 1)]; };
+            gain[(size_t) b] = std::clamp (0.2f * at (b - 1) + 0.6f * at (b) + 0.2f * at (b + 1), -15.0f, 10.0f);
         }
     }
 
