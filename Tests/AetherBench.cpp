@@ -90,6 +90,9 @@ int main (int argc, char** argv)
             juce::AudioBuffer<float> src (2, (int) rd->lengthInSamples);
             rd->read (&src, 0, src.getNumSamples(), 0, true, true);
             const double fs = rd->sampleRate;
+            // AETHER_PEAK_DB : la prise normalisée à ce crête (dBFS), pour l'entendre à un niveau de DAW réel
+            if (auto* pk = std::getenv ("AETHER_PEAK_DB"))
+                src.applyGain ((float) std::pow (10.0, std::atof (pk) / 20.0) / std::max (1.0e-6f, src.getMagnitude (0, src.getNumSamples())));
             for (int ai = 4; ai < argc; ai += 5)
             {
                 Engine e; e.prepare (fs, normal, 2);
@@ -145,6 +148,29 @@ int main (int argc, char** argv)
                     const int t = third (hz) - t0;
                     std::printf (" %+.1f", (mo[(size_t) t] - mi[(size_t) t]) / on.size());
                 }
+                // micro-dynamique : le relief À L'INTÉRIEUR des syllabes (niveau par 5 ms autour de sa moyenne sur 100 ms),
+                // sortie / entrée ; ce qu'on entend comme « écrasé » quand il baisse
+                {
+                    const int w = (int) (fs * 0.005);
+                    auto env = [&] (const juce::AudioBuffer<float>& x, int off)
+                    {
+                        std::vector<double> v;
+                        for (int st = off + (int) fs; st + w <= x.getNumSamples(); st += w) v.push_back (rmsDb (x, st, st + w));
+                        return v;
+                    };
+                    const auto ei = env (src, 0), eo = env (b, lat);
+                    const size_t ne = std::min (ei.size(), eo.size());
+                    double peak = -300; for (auto v : ei) peak = std::max (peak, v);
+                    double si = 0, so = 0; int cnt = 0;
+                    for (size_t i = 10; i + 10 < ne; ++i)
+                    {
+                        if (ei[i] < peak - 35) continue;
+                        double mi2 = 0, mo2 = 0; for (size_t j = i - 10; j <= i + 10; ++j) { mi2 += ei[j]; mo2 += eo[j]; }
+                        const double di = ei[i] - mi2 / 21, dO = eo[i] - mo2 / 21;
+                        si += di * di; so += dO * dO; ++cnt;
+                    }
+                    std::printf ("   relief %.2f", cnt > 0 ? std::sqrt (so / std::max (1e-9, si)) : 0.0);
+                }
                 // sifflantes : les crêtes (2 % les plus fortes) de 5-10 kHz, comparées à ce que devient l'aigu habituel (médiane)
                 {
                     const int ta = third (5000.0f) - t0, tb = third (10000.0f) - t0;
@@ -187,8 +213,8 @@ int main (int argc, char** argv)
         rd->read (&src, 0, src.getNumSamples(), 0, true, true);
         const juce::File dir (juce::String::fromUTF8 (argv[3])); dir.createDirectory();
         struct P { const char* name; float amount, lo, lm, hm, hi; };
-        const P ps[] { { "A neutre 5", 5, 0, 0, 0, 0 }, { "B presence air 6", 6, 0, -1, 3, 4 }, { "C chaleur 6", 6, 3, 1.5f, -1, 0 },
-                       { "D squash 9", 9, 0, 0, 1, 2 }, { "E squash 10 grit", 10, 1, 0, 3, 3 } };
+        const P ps[] { { "1 AMOUNT 5", 5, 0, 0, 0, 0 }, { "2 AMOUNT 7", 7, 0, 0, 0, 0 }, { "3 AMOUNT 8,5", 8.5f, 0, 0, 0, 0 },
+                       { "4 AMOUNT 10", 10, 0, 0, 0, 0 }, { "5 AMOUNT 10 presence air", 10, 0, -2, 3, 4 } };
         for (auto& p : ps)
         {
             Engine e; e.prepare (rd->sampleRate, normal, 2);
@@ -291,7 +317,7 @@ int main (int argc, char** argv)
         std::printf ("  sifflante sous HIGH +8 : %+.1f dB\n", d);
         check (d < 1.5, "HIGH ne fait pas siffler : les rafales d'aigu ne sont pas boostées");
     }
-    // ---- 6. SQUASH : sur un son dont le niveau monte et descend de 18 dB, la dynamique se resserre
+    // ---- 6. sur un son dont le niveau monte et descend de 18 dB, la dynamique reste (même SQUASH à fond)
     {
         auto in = pink (fs, n, 0.3f, 6);
         for (int i = 0; i < n; ++i) { const float g = ((i / (int) (fs * 0.5)) % 2) ? 1.0f : 0.125f; in.setSample (0, i, in.getSample (0, i) * g); in.setSample (1, i, in.getSample (1, i) * g); }
@@ -308,7 +334,33 @@ int main (int argc, char** argv)
         const double s6 = swing (6), s10 = swing (10);
         std::printf ("  écart fort / doux : AMOUNT 6 %.1f dB, AMOUNT 10 %.1f dB (au départ 18,1 dB)\n", s6, s10);
         check (std::abs (s6 - 18.06) < 1.5, "sous 7 : la dynamique est gardée (traitement indépendant du niveau)");
-        check (s10 < s6 - 2.5, "SQUASH : la dynamique se resserre (de la densité, pas un écrasement)");
+        check (std::abs (s10 - 18.06) < 1.5, "jusqu'à 10 : la dynamique de la voix est gardée (le SQUASH n'écrase pas)");
+    }
+    // ---- 6b. SQUASH : une bande qui RESSORT par moments (une dureté de +9 dB à 3 kHz, 0,2 s toutes les 0,5 s) est tenue
+    {
+        auto in = pink (fs, n, 0.3f, 7);
+        auto hot = pink (fs, n, 0.3f, 7, 3000, 9);
+        for (int i = 0; i < n; ++i) if ((i % (int) (fs * 0.5)) < (int) (fs * 0.2)) for (int c = 0; c < 2; ++c) in.setSample (c, i, hot.getSample (c, i));
+        auto pop = [&] (float amount)
+        {
+            Engine e; e.prepare (fs, normal, 2);
+            Settings s; s.amount = amount;
+            juce::AudioBuffer<float> out (in); run (e, s, out);
+            // on écoute la zone de 3 kHz seule
+            auto bp = juce::dsp::IIR::Coefficients<float>::makeBandPass (fs, 3000.0, 2.0);
+            for (int c = 0; c < 2; ++c) { juce::dsp::IIR::Filter<float> f (bp); auto* x = out.getWritePointer (c); for (int i = 0; i < out.getNumSamples(); ++i) x[i] = f.processSample (x[i]); }
+            double on = 0, off = 0; const int lat = e.getLatency();
+            for (int k = 6; k < 14; ++k)
+            {
+                const int a = (int) (fs * 0.5 * k) + lat;
+                on += rmsDb (out, a + (int) (fs * 0.05), a + (int) (fs * 0.18)); off += rmsDb (out, a + (int) (fs * 0.27), a + (int) (fs * 0.45));
+            }
+
+            return (on - off) / 8;
+        };
+        const double p6 = pop (6), p10 = pop (10);
+        std::printf ("  dureté qui ressort (écart avec / sans) : AMOUNT 6 %+.1f dB, AMOUNT 10 %+.1f dB\n", p6, p10);
+        check (p10 < p6 - 0.8, "SQUASH : ce qui ressort par moments est tenu");
     }
     // ---- 7. stabilité : toutes fréquences d'échantillonnage, blocs de taille aléatoire, réglages extrêmes, M/S, L/R
     {

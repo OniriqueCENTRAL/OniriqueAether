@@ -29,7 +29,7 @@ public:
         amount01 : intensité 0..1 (AMOUNT 0..7) */
     void compute (const std::array<float, kBands>& fast, const std::array<float, kBands>& tone, const std::array<float, kBands>& slow,
                   const std::array<float, kBands>& target, const std::array<float, kBands>& toneOffset, const std::array<float, kBands>& weight,
-                  float amount01) noexcept
+                  float amount01, float polish = 0.0f) noexcept
     {
         double num = 0, den = 0;
         std::array<float, kBands> d {};
@@ -62,22 +62,33 @@ public:
             const float l = slow[(size_t) std::max (0, b - 2)], r = slow[(size_t) std::min (kBands - 1, b + 2)];
             const float res = std::min (6.0f, std::max (0.0f, slow[(size_t) b] - 0.5f * (l + r) - 3.0f)) * present;
             // crête soudaine dans l'aigu : sifflante, dureté
-            float sib = 0.0f;
+            float sib = 0.0f, burst = 0.0f;
             if (hz > 2500.0f)
             {
                 const float crest = (fast[(size_t) b] - tone[(size_t) b]) - std::max (0.0f, bodyJump);   // l'aigu bondit SEUL
                 const float k = std::clamp ((crest - 4.0f) / 4.0f, 0.0f, 1.0f);
+                burst = k;
                 boost *= 1.0f - k;
                 tonePart *= toneOffset[(size_t) b] > 0.0f ? 1.0f - 0.7f * k : 1.0f;
                 sib = std::min (9.0f, 0.8f * std::max (0.0f, crest - 5.0f)) * present;
             }
             g[(size_t) b] = A * (cut + boost - 0.6f * res + tonePart);
+            // le POLI qui monte avec AMOUNT (4 à 10) : moins de boue vers 280 Hz, du croustillant vers 5 kHz, de l'air au-dessus
+            // de 8 kHz ; comme une voix prise dans un meilleur micro. Jamais sur une sifflante ni dans une bande vide.
+            if (polish > 0.0f)
+            {
+                const float x = bandOct (b);
+                auto gs = [x] (float c, float s) { return std::exp (-0.5f * (x - c) * (x - c) / (s * s)); };
+                float pol = 2.5f / (1.0f + std::exp (-(x - 3.0f) / 0.35f)) - 1.5f * gs (-1.84f, 0.5f) + 0.8f * gs (2.32f, 0.4f);
+                if (pol > 0.0f) pol *= present * (1.0f - 0.8f * burst);
+                g[(size_t) b] += polish * pol;
+            }
             hiss[(size_t) b] = std::sqrt (A) * sib;   // hors recentrage : une sifflante tenue ne remonte pas le reste
         }
         // sonie neutre : la correction est recentrée (70 %) sur sa moyenne pondérée par l'oreille et la présence
         double gn = 0, gd = 0;
         for (int b = 0; b < kBands; ++b) { gn += (double) weight[(size_t) b] * g[(size_t) b]; gd += weight[(size_t) b]; }
-        const float gm = gd > 0 ? 0.7f * (float) (gn / gd) : 0.0f;
+        const float gm = gd > 0 ? (float) (gn / gd) : 0.0f;
         for (int b = 0; b < kBands; ++b) g[(size_t) b] -= gm * std::clamp ((slow[(size_t) b] - (top - 48.0f)) / 12.0f, 0.0f, 1.0f);   // jamais dans le vide
         for (int b = 0; b < kBands; ++b) g[(size_t) b] -= hiss[(size_t) b];
         for (int b = 0; b < kBands; ++b)

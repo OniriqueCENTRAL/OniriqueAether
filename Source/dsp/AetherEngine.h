@@ -79,7 +79,7 @@ public:
             work[c].assign ((size_t) (2 * N), 0.0f);
             dry[c].assign ((size_t) (N + 8), 0.0f);
             analysis[c].prepare (fs, N, hop);
-            gainS[c].fill (0.0f);
+            gainS[c].fill (0.0f); makeup[c] = 0.0f;
             eq[c].prepare (fs);
         }
         for (auto& v : binsIn) v = 0;
@@ -221,7 +221,9 @@ private:
             wz[(size_t) b] = std::min (juce::jlimit (0.0f, 1.0f, 2.0f * std::log2 (hz / from)), juce::jlimit (0.0f, 1.0f, -2.0f * std::log2 (hz / to)));
         }
         const float amt = juce::jlimit (0.0f, 10.0f, settings.amount);
-        const float a01 = std::pow (std::min (amt, 7.0f) / 7.0f, 1.3f);
+        // le nettoyage continue de monter jusqu'à 10 (bouton magique : plus on pousse, plus la voix s'améliore)
+        const float a01 = std::min (1.35f, std::pow (amt / 7.0f, 1.3f));
+        const float polish = juce::jlimit (0.0f, 1.0f, (amt - 4.0f) / 6.0f);
         const float sq = juce::jlimit (0.0f, 1.0f, (amt - 7.0f) / 3.0f);
         const float down = 1.0f - std::exp (-frameSec / (attackMs (settings.attack) * 0.001f));
         const float upC = 1.0f - std::exp (-frameSec / (releaseMs (settings.release) * 0.001f));
@@ -242,12 +244,25 @@ private:
             auto& an = analysis[g];
             an.updatePower (p);
             target[g].compute (an.slow, wz, settings.tones);
-            correction[g].compute (an.fast, an.tone, an.slow, target[g].target, target[g].toneOffset, target[g].weight, a01);
-            squash[g].compute (an.fast, an.slow, target[g].target, target[g].weight, sq, settings.squashCal);
+            correction[g].compute (an.fast, an.tone, an.slow, target[g].target, target[g].toneOffset, target[g].weight, a01, polish);
+            squash[g].compute (an.fast, an.tone, an.slow, target[g].weight, sq, settings.squashCal);
             meter = std::max (meter, squash[g].meter);
+            // volume tenu : ce qu'AETHER retire en énergie (pondérée par l'oreille) est rendu en douceur (sur ~1,5 s) ;
+            // pousser AMOUNT nettoie et resserre sans rendre la voix plus petite
+            {
+                double pin = 0, pout = 0;
+                for (int b = 0; b < kBands; ++b)
+                {
+                    const double pw0 = std::pow (10.0, (an.tone[(size_t) b] + earDb (bandHz (b))) / 10.0);
+                    pin += pw0;
+                    pout += pw0 * std::pow (10.0, (wz[(size_t) b] * (correction[g].gain[(size_t) b] + squash[g].gain[(size_t) b])) / 10.0);
+                }
+                const float m = pin > 1e-20 ? (float) (10.0 * std::log10 (pout / pin)) : 0.0f;
+                makeup[g] += (1.0f - std::exp (-frameSec / 1.5f)) * (juce::jlimit (-8.0f, 4.0f, m) - makeup[g]);
+            }
             for (int b = 0; b < kBands; ++b)
             {
-                const float t = juce::jlimit (-18.0f, 12.0f, (correction[g].gain[(size_t) b] + squash[g].gain[(size_t) b]) * wz[(size_t) b]);
+                const float t = juce::jlimit (-18.0f, 12.0f, (correction[g].gain[(size_t) b] + squash[g].gain[(size_t) b] - makeup[g]) * wz[(size_t) b]);
                 float& v = gainS[g][(size_t) b];
                 v += (t < v ? down : upC) * (t - v);   // une coupe arrive à l'ATTACK, un retour au RELEASE
             }
@@ -314,6 +329,7 @@ private:
     SquashEngine squash[2];
     MinPhaseEq eq[2];
     std::array<float, kBands> gainS[2] {};
+    float makeup[2] { 0.0f, 0.0f };
     Settings settings;
     float frameSec = 0.005f, smoothA = 0.001f, lvlA = 0.0001f;
     float inS = 1, trimS = 1, outS = 1, mixS = 1, byS = 0, deltaS = 0;
