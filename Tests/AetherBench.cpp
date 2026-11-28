@@ -1,0 +1,241 @@
+// Banc d'ONIRIQUE AETHER : le moteur fait-il vraiment ce qu'il promet ?
+//   AetherBench                          les mesures
+//   AetherBench render voix.wav dossier  rend une voix (ou un mix) avec quelques réglages, pour l'écoute
+#include <juce_audio_basics/juce_audio_basics.h>
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <juce_dsp/juce_dsp.h>
+#include "dsp/AetherEngine.h"
+#include <cstdio>
+#include <chrono>
+
+using namespace aether;
+static int fails = 0;
+static void check (bool ok, const char* what) { std::printf ("  %s  %s\n", ok ? "ok  " : "ÉCHEC", what); if (! ok) ++fails; }
+
+static juce::AudioBuffer<float> pink (double fs, int n, float amp, int seed, float bumpHz = 0, float bumpDb = 0)
+{
+    juce::AudioBuffer<float> b (2, n);
+    for (int c = 0; c < 2; ++c)
+    {
+        juce::Random r (seed + c);
+        float b0 = 0, b1 = 0, b2 = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const float w = r.nextFloat() * 2 - 1;
+            b0 = 0.99765f * b0 + w * 0.0990460f; b1 = 0.96300f * b1 + w * 0.2965164f; b2 = 0.57000f * b2 + w * 1.0526913f;
+            b.setSample (c, i, (b0 + b1 + b2 + w * 0.1848f) * 0.2f * amp);
+        }
+    }
+    if (bumpHz > 0)
+    {
+        onirique::Biquad f; f.setCoeffs (onirique::BiquadCoeffs::peaking (fs, bumpHz, 1.4, bumpDb));
+        for (int c = 0; c < 2; ++c) for (int i = 0; i < n; ++i) b.setSample (c, i, f.process (b.getSample (c, i), c));
+    }
+    return b;
+}
+
+static void run (Engine& e, const Settings& s, juce::AudioBuffer<float>& b, int block = 512, bool randomBlocks = false)
+{
+    Display d;
+    juce::Random r (3);
+    for (int i = 0; i < b.getNumSamples();)
+    {
+        const int k = std::min (randomBlocks ? 1 + r.nextInt (2048) : block, b.getNumSamples() - i);
+        juce::AudioBuffer<float> v (b.getArrayOfWritePointers(), b.getNumChannels(), i, k);
+        e.process (v, s, d);
+        i += k;
+    }
+}
+
+// énergie (dB) par tiers d'octave sur la 2e moitié, mono
+static std::vector<double> thirds (const juce::AudioBuffer<float>& b, double fs)
+{
+    constexpr int order = 14, N = 1 << order;
+    juce::dsp::FFT fft (order);
+    std::vector<double> sum (31, 0.0); int cnt = 0;
+    std::vector<float> buf (2 * N);
+    for (int st = b.getNumSamples() / 2; st + N <= b.getNumSamples(); st += N / 2)
+    {
+        for (int i = 0; i < N; ++i) buf[(size_t) i] = 0.5f * (b.getSample (0, st + i) + b.getSample (b.getNumChannels() - 1, st + i)) * (0.5f - 0.5f * std::cos (6.2831853f * i / (N - 1)));
+        std::fill (buf.begin() + N, buf.end(), 0.0f);
+        fft.performFrequencyOnlyForwardTransform (buf.data());
+        for (int k = 1; k < N / 2; ++k)
+        {
+            const int t = (int) std::floor (3.0 * std::log2 (k * fs / N / 20.0) + 0.5);
+            if (t >= 0 && t < 31) sum[(size_t) t] += (double) buf[(size_t) k] * buf[(size_t) k];
+        }
+        ++cnt;
+    }
+    for (auto& v : sum) v = 10 * std::log10 (v / std::max (1, cnt) + 1e-20);
+    return sum;
+}
+static int third (float hz) { return (int) std::floor (3.0 * std::log2 (hz / 20.0) + 0.5); }
+static double rmsDb (const juce::AudioBuffer<float>& b, int a, int z)
+{
+    double s = 0; for (int c = 0; c < b.getNumChannels(); ++c) for (int i = a; i < z; ++i) s += (double) b.getSample (c, i) * b.getSample (c, i);
+    return 10 * std::log10 (s / ((z - a) * b.getNumChannels()) + 1e-20);
+}
+
+int main (int argc, char** argv)
+{
+    if (argc > 3 && juce::String (argv[1]) == "render")
+    {
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (juce::File (juce::String::fromUTF8 (argv[2]))));
+        if (! rd) { std::printf ("fichier illisible\n"); return 1; }
+        juce::AudioBuffer<float> src (2, (int) rd->lengthInSamples);
+        rd->read (&src, 0, src.getNumSamples(), 0, true, true);
+        const juce::File dir (juce::String::fromUTF8 (argv[3])); dir.createDirectory();
+        struct P { const char* name; float amount, lo, lm, hm, hi; };
+        const P ps[] { { "A neutre 5", 5, 0, 0, 0, 0 }, { "B presence air 6", 6, 0, -1, 3, 4 }, { "C chaleur 6", 6, 3, 1.5f, -1, 0 },
+                       { "D squash 9", 9, 0, 0, 1, 2 }, { "E squash 10 grit", 10, 1, 0, 3, 3 } };
+        for (auto& p : ps)
+        {
+            Engine e; e.prepare (rd->sampleRate, normal, 2);
+            Settings s; s.amount = p.amount; s.tones[0].level = p.lo; s.tones[1].level = p.lm; s.tones[2].level = p.hm; s.tones[3].level = p.hi;
+            juce::AudioBuffer<float> b (src);
+            run (e, s, b);
+            // calage du niveau (comme WET TRIM « SET ») pour écouter la couleur, pas le volume
+            const double g = rmsDb (src, 0, src.getNumSamples()) - rmsDb (b, 0, b.getNumSamples());
+            b.applyGain ((float) std::pow (10.0, g / 20.0));
+            const auto f = dir.getChildFile (juce::String ("AETHER ") + p.name + ".wav");
+            f.deleteFile();
+            juce::WavAudioFormat wav;
+            std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (new juce::FileOutputStream (f), rd->sampleRate, 2, 24, {}, 0));
+            if (w) w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+            std::printf ("  rendu : %s (calage %+.1f dB)\n", p.name, g);
+        }
+        return 0;
+    }
+
+    const double fs = 48000.0;
+    const int n = (int) (fs * 8);
+    // ---- 1. transparence et latence : AMOUNT 0, tons à 0 = le son d'origine, retardé de la latence déclarée
+    for (int q = 0; q < 3; ++q)
+    {
+        Engine e; e.prepare (fs, q, 2);
+        Settings s; s.amount = 0;
+        auto in = pink (fs, (int) fs * 3, 0.3f, 1);
+        juce::AudioBuffer<float> out (in);
+        run (e, s, out, 333);
+        const int lat = e.getLatency();
+        float err = 0;
+        for (int c = 0; c < 2; ++c) for (int i = lat + 4096; i < out.getNumSamples(); ++i) err = std::max (err, std::abs (out.getSample (c, i) - in.getSample (c, i - lat)));
+        std::printf ("  %s : latence %d, écart max %.2e\n", q == 0 ? "NORMAL" : q == 1 ? "HIGH" : "LOW LATENCY", lat, err);
+        check (err < 2.0e-4f, "neutre : le son d'origine, à la latence déclarée près");
+    }
+    // ---- 2. BYPASS et MIX 0 : le son d'origine exact (retardé de la latence)
+    {
+        Engine e; e.prepare (fs, normal, 2);
+        Settings s; s.amount = 8; s.tones[3].level = 6; s.bypass = true;
+        auto in = pink (fs, (int) fs * 2, 0.3f, 2);
+        juce::AudioBuffer<float> out (in); run (e, s, out);
+        float err = 0; const int lat = e.getLatency();
+        for (int c = 0; c < 2; ++c) for (int i = lat + 4096; i < out.getNumSamples(); ++i) err = std::max (err, std::abs (out.getSample (c, i) - in.getSample (c, i - lat)));
+        check (err < 1.0e-6f, "BYPASS : le son d'origine exact");
+    }
+    // ---- 3. une accumulation (+8 dB à 300 Hz, « carton ») est corrigée ; le reste ne bouge presque pas
+    {
+        auto in = pink (fs, n, 0.3f, 3, 300, 8);
+        const auto a = thirds (in, fs);
+        for (int q : { normal, lowLatency })
+        {
+            Engine e; e.prepare (fs, q, 2);
+            Settings s; s.amount = 6;
+            juce::AudioBuffer<float> out (in); run (e, s, out);
+            const auto b = thirds (out, fs);
+            auto rel = [] (const std::vector<double>& v, int i) { double m = 0; for (int k = 8; k < 27; ++k) m += v[(size_t) k]; return v[(size_t) i] - m / 19; };
+            const double before = rel (a, third (300)), after = rel (b, third (300));
+            std::printf ("  %s : bosse 300 Hz %+.1f dB -> %+.1f dB ; 3 kHz %+.1f -> %+.1f\n", q == normal ? "NORMAL" : "LOW LATENCY", before, after, rel (a, third (3000)), rel (b, third (3000)));
+            check (after < before - 3.0, "l'accumulation à 300 Hz est tenue");
+        }
+    }
+    // ---- 4. HIGH +6 : plus de brillance, niveau global presque inchangé (les contrôles sont recentrés)
+    {
+        auto in = pink (fs, n, 0.3f, 4);
+        Engine e; e.prepare (fs, normal, 2);
+        Settings s; s.amount = 6; s.tones[3].level = 6;
+        juce::AudioBuffer<float> out (in); run (e, s, out);
+        const auto a = thirds (in, fs), b = thirds (out, fs);
+        const double air = (b[(size_t) third (10000)] - a[(size_t) third (10000)]) - (b[(size_t) third (500)] - a[(size_t) third (500)]);
+        const double lv = rmsDb (out, n / 2, n) - rmsDb (in, n / 2, n);
+        std::printf ("  HIGH +6 : air (10 kHz face à 500 Hz) %+.1f dB, niveau global %+.1f dB\n", air, lv);
+        check (air > 2.0, "HIGH : plus de brillance");
+        check (std::abs (lv) < 2.0, "la sonie reste à peu près la même");
+    }
+    // ---- 5. sifflantes : HIGH +8 sur un son avec des sifflantes (rafales à 7 kHz) : les rafales ne sont pas boostées
+    {
+        auto in = pink (fs, n, 0.15f, 5);
+        juce::Random r (9);
+        onirique::Biquad bp; bp.setCoeffs (onirique::BiquadCoeffs::bandpass (fs, 7000, 2.0));
+        for (int i = 0; i < n; ++i)
+        {
+            const bool burst = (i / (int) (fs * 0.25)) % 4 == 1;   // 0,25 s de « s » toutes les secondes
+            const float s = burst ? bp.process ((r.nextFloat() * 2 - 1) * 1.2f, 0) : 0.0f;
+            in.setSample (0, i, in.getSample (0, i) + s); in.setSample (1, i, in.getSample (1, i) + s);
+        }
+        Engine e; e.prepare (fs, normal, 2);
+        Settings s; s.amount = 6; s.tones[3].level = 8;
+        juce::AudioBuffer<float> out (in); run (e, s, out);
+        // pendant une rafale (après la latence) : le niveau à 7 kHz ne monte pas
+        const int lat = e.getLatency(), a0 = (int) (fs * 5.30) , a1 = (int) (fs * 5.45);
+        onirique::Biquad m1, m2; m1.setCoeffs (onirique::BiquadCoeffs::bandpass (fs, 7000, 3.0)); m2.setCoeffs (onirique::BiquadCoeffs::bandpass (fs, 7000, 3.0));
+        double ei = 0, eo = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const float x = m1.process (in.getSample (0, i), 0), y = m2.process (out.getSample (0, i), 0);
+            if (i >= a0 && i < a1) ei += (double) x * x;
+            if (i >= a0 + lat && i < a1 + lat) eo += (double) y * y;
+        }
+        const double d = 10 * std::log10 (eo / ei);
+        std::printf ("  sifflante sous HIGH +8 : %+.1f dB\n", d);
+        check (d < 1.5, "HIGH ne fait pas siffler : les rafales d'aigu ne sont pas boostées");
+    }
+    // ---- 6. SQUASH : sur un son dont le niveau monte et descend de 18 dB, la dynamique se resserre
+    {
+        auto in = pink (fs, n, 0.3f, 6);
+        for (int i = 0; i < n; ++i) { const float g = ((i / (int) (fs * 0.5)) % 2) ? 1.0f : 0.125f; in.setSample (0, i, in.getSample (0, i) * g); in.setSample (1, i, in.getSample (1, i) * g); }
+        auto swing = [&] (float amount)
+        {
+            Engine e; e.prepare (fs, normal, 2);
+            Settings s; s.amount = amount;
+            juce::AudioBuffer<float> out (in); run (e, s, out);
+            const int lat = e.getLatency(), hi0 = (int) (fs * 4.6) + lat, lo0 = (int) (fs * 5.1) + lat;
+            return rmsDb (out, hi0, hi0 + (int) (fs * 0.3)) - rmsDb (out, lo0, lo0 + (int) (fs * 0.3));
+        };
+        const double s6 = swing (6), s10 = swing (10);
+        std::printf ("  écart fort / doux : AMOUNT 6 %.1f dB, AMOUNT 10 %.1f dB (au départ 18,1 dB)\n", s6, s10);
+        check (std::abs (s6 - 18.06) < 1.5, "sous 7 : la dynamique est gardée (traitement indépendant du niveau)");
+        check (s10 < s6 - 4.0, "SQUASH : la dynamique se resserre");
+    }
+    // ---- 7. stabilité : toutes fréquences d'échantillonnage, blocs de taille aléatoire, réglages extrêmes, M/S, L/R
+    {
+        bool ok = true; float pk = 0;
+        for (double r : { 44100.0, 48000.0, 96000.0, 192000.0 })
+            for (int q = 0; q < 3; ++q)
+                for (int st = 0; st < 3; ++st)
+                {
+                    Engine e; e.prepare (r, q, 2);
+                    Settings s; s.amount = 10; s.stereo = st; s.tones[0].level = 10; s.tones[1].level = -10; s.tones[2].level = 10; s.tones[3].level = 10;
+                    s.attack = 0; s.release = 0; s.squashCal = 24;
+                    auto in = pink (r, (int) (r * 2), 1.5f, 7);
+                    run (e, s, in, 0, true);
+                    for (int c = 0; c < 2; ++c) for (int i = 0; i < in.getNumSamples(); ++i) { const float v = in.getSample (c, i); ok &= std::isfinite (v); pk = std::max (pk, std::abs (v)); }
+                }
+        std::printf ("  crête la plus haute aux réglages extrêmes : %.2f\n", pk);
+        check (ok && pk < 30.0f, "aucune valeur invalide ni emballement (44,1 / 48 / 96 / 192 kHz, blocs de 1 à 2048)");
+    }
+    // ---- 8. charge : secondes de calcul par seconde de son (stéréo, 48 kHz)
+    for (int q = 0; q < 3; ++q)
+    {
+        Engine e; e.prepare (fs, q, 2);
+        Settings s; s.amount = 8;
+        auto in = pink (fs, (int) fs * 10, 0.3f, 8);
+        const auto t0 = std::chrono::steady_clock::now();
+        run (e, s, in, 256);
+        const double sec = std::chrono::duration<double> (std::chrono::steady_clock::now() - t0).count();
+        std::printf ("  charge %s : %.1f %% d'un cœur\n", q == 0 ? "NORMAL" : q == 1 ? "HIGH" : "LOW LATENCY", sec / 10.0 * 100.0);
+    }
+    std::printf (fails == 0 ? "\nTOUT EST BON\n" : "\n%d ÉCHEC(S)\n", fails);
+    return fails == 0 ? 0 : 1;
+}

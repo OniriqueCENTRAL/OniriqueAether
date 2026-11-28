@@ -1,0 +1,289 @@
+#pragma once
+
+#include <juce_audio_basics/juce_audio_basics.h>
+#include <juce_dsp/juce_dsp.h>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <vector>
+#include "Bands.h"
+#include "Analysis.h"
+#include "Target.h"
+#include "Correction.h"
+#include "Squash.h"
+#include "MinPhaseEq.h"
+#include "Common.h"
+
+//==============================================================================
+//  ONIRIQUE AETHER : le moteur (voir ARCHITECTURE.md). Il relie les modules :
+//   1. Input Analysis      gain d'entrée, routage stéréo (LINKED, M/S, L/R, mono), niveaux pour les calibrages
+//   2. Spectral Analysis   (Analysis.h) sur chaque trame STFT
+//   3. Adaptive Target     (Target.h)
+//   4. Frequency Correction(Correction.h)
+//   5/6. Dynamic + Squash  (Squash.h)
+//   filtrage               STFT à recouvrement 75 % (NORMAL, HIGH) ou cloches à phase minimale (LOW LATENCY)
+//   7. Output Stage        WET TRIM, MIX en phase, DELTA, OUTPUT, BYPASS en fondu
+//  Tout est alloué dans prepare() ; le fil audio n'alloue rien et ne verrouille rien.
+//==============================================================================
+namespace aether
+{
+using onirique::dbToGain; using onirique::sanitize;
+}
+namespace aether
+{
+enum Quality { normal = 0, high = 1, lowLatency = 2 };
+enum StereoMode { linked = 0, midSide = 1, leftRight = 2 };
+
+struct Settings
+{
+    float amount = 5.0f;                    // 0..10 (au-dessus de 7 : SQUASH)
+    ToneControl tones[4] { { 0, 120, true }, { 0, 400, true }, { 0, 2800, true }, { 0, 9000, true } };
+    float attack = 40.0f, release = 40.0f;   // 0 rapide .. 100 lent
+    float from = 20.0f, to = 20000.0f;
+    float squashCal = 0.0f, inputDb = 0.0f, wetTrimDb = 0.0f, mix = 1.0f, outputDb = 0.0f, link = 0.5f;
+    int stereo = linked;
+    bool delta = false, bypass = false;
+};
+
+/** Ce que l'écran montre (écrit par le fil audio, lu par l'interface, sans verrou). */
+struct Display
+{
+    std::array<std::atomic<float>, kBands> input, target, gain, tone, squash;
+    std::atomic<float> squashMeter { 0.0f }, inLevel { -100.0f }, outLevel { -100.0f };
+    std::atomic<int> sequence { 0 };
+    Display() { for (int i = 0; i < kBands; ++i) { input[(size_t) i] = -100.0f; target[(size_t) i] = -100.0f; gain[(size_t) i] = 0.0f; tone[(size_t) i] = 0.0f; squash[(size_t) i] = 0.0f; } }
+};
+
+class Engine
+{
+public:
+    void prepare (double sampleRate, int quality, int numChannels)
+    {
+        fs = sampleRate;
+        q = juce::jlimit (0, 2, quality);
+        nch = juce::jlimit (1, 2, numChannels);
+        const int base = fs <= 50000.0 ? 1 : (fs <= 100000.0 ? 2 : 4);
+        N = (q == high ? 2048 : 1024) * base;
+        hop = N / 4;
+        order = 0; while ((1 << order) < N) ++order;
+        fft = std::make_unique<juce::dsp::FFT> (order);
+        latency = q == lowLatency ? 0 : N;
+        win.assign ((size_t) N, 0.0f);
+        for (int i = 0; i < N; ++i) win[(size_t) i] = std::sqrt (0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) N));   // racine de Hann périodique
+        for (int c = 0; c < 2; ++c)
+        {
+            inBuf[c].assign ((size_t) N, 0.0f);
+            ola[c].assign ((size_t) N, 0.0f);
+            outHop[c].assign ((size_t) hop, 0.0f);
+            work[c].assign ((size_t) (2 * N), 0.0f);
+            dry[c].assign ((size_t) (N + 8), 0.0f);
+            analysis[c].prepare (fs, N, hop);
+            gainS[c].fill (0.0f);
+            eq[c].prepare (fs);
+        }
+        binPos.assign ((size_t) N / 2 + 1, 0.0f);
+        for (int k = 0; k <= N / 2; ++k) binPos[(size_t) k] = juce::jlimit (0.0f, (float) (kBands - 1), bandPos ((float) k * (float) fs / (float) N));
+        pos = N - hop; dryPos = 0;
+        frameSec = (float) hop / (float) fs;
+        smoothA = (float) (1.0 - std::exp (-1.0 / (0.03 * fs)));
+        lvlA = (float) (1.0 - std::exp (-1.0 / (3.0 * fs)));
+        inMs = wetMs = 1.0e-8;
+        mixS = 1.0f; outS = 1.0f; byS = 0.0f; deltaS = 0.0f; trimS = 1.0f; inS = 1.0f;
+        first = true;
+    }
+
+    int getLatency() const noexcept { return latency; }
+    int getQuality() const noexcept { return q; }
+
+    void process (juce::AudioBuffer<float>& buf, const Settings& s, Display& disp)
+    {
+        settings = s;
+        const int n = buf.getNumSamples();
+        const int chans = std::min (nch, buf.getNumChannels());
+        if (n <= 0 || chans <= 0) return;
+        float* L = buf.getWritePointer (0);
+        float* R = chans > 1 ? buf.getWritePointer (1) : nullptr;
+        const bool stereoIn = R != nullptr;
+        const int mode = stereoIn ? s.stereo : linked;
+        const int groups = (stereoIn && mode != linked) ? 2 : 1;   // analyses séparées (M/S, L/R) ou une seule
+
+        for (int c = 0; c < 2; ++c) analysis[c].setTimes (attackMs (s.attack), releaseMs (s.release));
+        const float inT = dbToGain (s.inputDb), trimT = dbToGain (s.wetTrimDb), outT = dbToGain (s.outputDb);
+        const float mixT = juce::jlimit (0.0f, 1.0f, s.mix), byT = s.bypass ? 1.0f : 0.0f, deltaT = s.delta ? 1.0f : 0.0f;
+        if (first) { inS = inT; trimS = trimT; outS = outT; mixS = mixT; byS = byT; deltaS = deltaT; first = false; }
+
+        for (int i = 0; i < n; ++i)
+        {
+            inS += smoothA * (inT - inS); trimS += smoothA * (trimT - trimS); outS += smoothA * (outT - outS);
+            mixS += smoothA * (mixT - mixS); byS += smoothA * (byT - byS); deltaS += smoothA * (deltaT - deltaS);
+            const float xl = L[i], xr = stereoIn ? R[i] : xl;
+            // 1. entrée : gain, puis le domaine de traitement
+            const float gl = xl * inS, gr = xr * inS;
+            float p0 = gl, p1 = gr;
+            if (stereoIn && mode == midSide) { p0 = 0.5f * (gl + gr); p1 = 0.5f * (gl - gr); }
+            inMs += lvlA * (0.5 * ((double) gl * gl + (double) gr * gr) - inMs);
+            // le son direct, retardé de la latence (MIX, DELTA, BYPASS restent en phase)
+            dry[0][(size_t) dryPos] = xl; dry[1][(size_t) dryPos] = xr;
+            const int rp = (dryPos - latency + (int) dry[0].size()) % (int) dry[0].size();
+            const float dl = dry[0][(size_t) rp], dr = dry[1][(size_t) rp];
+            dryPos = (dryPos + 1) % (int) dry[0].size();
+
+            // la trame STFT : les échantillons entrent, la sortie est lue au rythme du saut
+            const int k = pos - (N - hop);
+            float y0, y1;
+            inBuf[0][(size_t) pos] = p0; inBuf[1][(size_t) pos] = stereoIn ? p1 : p0;
+            if (q == lowLatency) { y0 = eq[0].process (p0, 0); y1 = stereoIn ? eq[groups > 1 ? 1 : 0].process (p1, 1) : y0; }
+            else { y0 = outHop[0][(size_t) k]; y1 = stereoIn ? outHop[1][(size_t) k] : y0; }
+            if (++pos == N) { frame (groups, stereoIn, disp); pos = N - hop; }
+
+            // retour en gauche / droite
+            float wl = y0, wr = y1;
+            if (stereoIn && mode == midSide) { wl = y0 + y1; wr = y0 - y1; }
+            wl *= trimS; wr *= trimS;
+            wetMs += lvlA * (0.5 * ((double) wl * wl + (double) wr * wr) - wetMs);
+            // 7. sortie : DELTA (ce que le traitement change), MIX, OUTPUT, BYPASS
+            const float dgl = dl * inS, dgr = dr * inS;
+            const float tl = wl + deltaS * (wl - dgl - wl), tr = wr + deltaS * (wr - dgr - wr);
+            float ol = dl + mixS * (tl - dl), orr = dr + mixS * (tr - dr);
+            ol *= outS; orr *= outS;
+            ol += byS * (dl - ol); orr += byS * (dr - orr);
+            L[i] = sanitize (ol);
+            if (stereoIn) R[i] = sanitize (orr);
+        }
+        disp.inLevel.store (levelDb (inMs)); disp.outLevel.store (levelDb (wetMs));
+    }
+
+    /** niveaux moyens (≈ LUFS court terme, sans pondération) : entrée et sortie traitée, pour les calibrages SET */
+    float inputLevelDb() const noexcept { return levelDb (inMs); }
+    float wetLevelDb() const noexcept { return levelDb (wetMs); }
+
+private:
+    static float levelDb (double ms) noexcept { return 10.0f * (float) std::log10 (ms + 1e-12) + 0.0f; }
+    static float attackMs (float p) noexcept { return 3.0f * std::pow (30.0f, juce::jlimit (0.0f, 100.0f, p) / 100.0f); }    // 3 .. 90 ms
+    static float releaseMs (float p) noexcept { return 40.0f * std::pow (25.0f, juce::jlimit (0.0f, 100.0f, p) / 100.0f); }  // 40 ms .. 1 s
+
+    // une trame : analyse, cible, correction, squash, lissage, puis filtrage (STFT) ou réglage des cloches (LOW LATENCY)
+    void frame (int groups, bool stereoIn, Display& disp)
+    {
+        const int chans = stereoIn ? 2 : 1;
+        std::array<std::array<double, kBands>, 2> pw {};
+        for (int c = 0; c < chans; ++c)
+        {
+            auto& w = work[(size_t) c];
+            for (int i = 0; i < N; ++i) w[(size_t) i] = inBuf[c][(size_t) i] * win[(size_t) i];
+            std::fill (w.begin() + N, w.end(), 0.0f);
+            fft->performRealOnlyForwardTransform (w.data(), true);
+            for (int k = 1; k <= N / 2; ++k)
+            {
+                const double p2 = (double) w[(size_t) (2 * k)] * w[(size_t) (2 * k)] + (double) w[(size_t) (2 * k + 1)] * w[(size_t) (2 * k + 1)];
+                const int b = binBand (k);
+                if (b >= 0) pw[(size_t) c][(size_t) b] += p2;
+            }
+        }
+        // zone traitée (FROM - TO) : fondu d'une demi-octave vers l'intérieur
+        std::array<float, kBands> wz {};
+        const float from = std::max (20.0f, std::min (settings.from, settings.to * 0.7f)), to = std::max (from * 1.4f, settings.to);
+        for (int b = 0; b < kBands; ++b)
+        {
+            const float hz = bandHz (b);
+            wz[(size_t) b] = std::min (juce::jlimit (0.0f, 1.0f, 2.0f * std::log2 (hz / from)), juce::jlimit (0.0f, 1.0f, -2.0f * std::log2 (hz / to)));
+        }
+        const float amt = juce::jlimit (0.0f, 10.0f, settings.amount);
+        const float a01 = std::pow (std::min (amt, 7.0f) / 7.0f, 1.3f);
+        const float sq = juce::jlimit (0.0f, 1.0f, (amt - 7.0f) / 3.0f);
+        const float down = 1.0f - std::exp (-frameSec / (attackMs (settings.attack) * 0.001f));
+        const float upC = 1.0f - std::exp (-frameSec / (releaseMs (settings.release) * 0.001f));
+        float meter = 0;
+        for (int g = 0; g < groups; ++g)
+        {
+            // l'analyse du groupe : son canal, ou les deux sommés (LINKED) ; LINK rapproche les analyses séparées
+            std::array<double, kBands> p {};
+            for (int b = 0; b < kBands; ++b)
+            {
+                if (groups == 1) p[(size_t) b] = (pw[0][(size_t) b] + (chans > 1 ? pw[1][(size_t) b] : 0.0)) / (double) chans;
+                else
+                {
+                    const double avg = 0.5 * (pw[0][(size_t) b] + pw[1][(size_t) b]);
+                    p[(size_t) b] = pw[(size_t) g][(size_t) b] + (double) settings.link * (avg - pw[(size_t) g][(size_t) b]);
+                }
+            }
+            auto& an = analysis[g];
+            an.updatePower (p);
+            target[g].compute (an.slow, wz, settings.tones);
+            correction[g].compute (an.fast, an.slow, target[g].target, target[g].weight, a01);
+            squash[g].compute (an.fast, target[g].target, target[g].weight, sq, settings.squashCal);
+            meter = std::max (meter, squash[g].meter);
+            for (int b = 0; b < kBands; ++b)
+            {
+                const float t = juce::jlimit (-18.0f, 12.0f, (correction[g].gain[(size_t) b] + squash[g].gain[(size_t) b]) * wz[(size_t) b]);
+                float& v = gainS[g][(size_t) b];
+                v += (t < v ? down : upC) * (t - v);   // une coupe arrive à l'ATTACK, un retour au RELEASE
+            }
+        }
+        // filtrage
+        for (int c = 0; c < chans; ++c)
+        {
+            const int g = groups > 1 ? c : 0;
+            if (q == lowLatency) continue;
+            auto& w = work[(size_t) c];
+            for (int k = 0; k <= N / 2; ++k)
+            {
+                const float gain = dbToGain (curve (g, binPos[(size_t) k]));
+                w[(size_t) (2 * k)] *= gain; w[(size_t) (2 * k + 1)] *= gain;
+            }
+            fft->performRealOnlyInverseTransform (w.data());
+            auto& o = ola[(size_t) c];
+            for (int i = 0; i < N; ++i) o[(size_t) i] += w[(size_t) i] * win[(size_t) i] * 0.5f;   // racine de Hann² à 75 % : somme 2
+            std::copy (o.begin(), o.begin() + hop, outHop[(size_t) c].begin());
+            std::copy (o.begin() + hop, o.end(), o.begin());
+            std::fill (o.end() - hop, o.end(), 0.0f);
+        }
+        if (q == lowLatency)
+            for (int g = 0; g < groups; ++g) eq[g].setCurve ([this, g] (float hz) { return curve (g, juce::jlimit (0.0f, (float) (kBands - 1), bandPos (hz))); });
+        // la trame suivante : on garde les N - saut derniers échantillons
+        for (int c = 0; c < 2; ++c) std::copy (inBuf[c].begin() + hop, inBuf[c].end(), inBuf[c].begin());
+        // l'écran (le premier groupe : LINKED, mid ou gauche)
+        for (int b = 0; b < kBands; ++b)
+        {
+            disp.input[(size_t) b].store (analysis[0].fast[(size_t) b], std::memory_order_relaxed);
+            disp.target[(size_t) b].store (target[0].target[(size_t) b], std::memory_order_relaxed);
+            disp.gain[(size_t) b].store (gainS[0][(size_t) b], std::memory_order_relaxed);
+            disp.tone[(size_t) b].store (target[0].toneOffset[(size_t) b], std::memory_order_relaxed);
+            disp.squash[(size_t) b].store (squash[0].gain[(size_t) b], std::memory_order_relaxed);
+        }
+        disp.squashMeter.store (meter, std::memory_order_relaxed);
+        disp.sequence.fetch_add (1, std::memory_order_release);
+    }
+
+    float curve (int g, float pos) const noexcept
+    {
+        const int i0 = (int) pos, i1 = std::min (kBands - 1, i0 + 1);
+        const float f = pos - (float) i0;
+        return gainS[g][(size_t) i0] + f * (gainS[g][(size_t) i1] - gainS[g][(size_t) i0]);
+    }
+    int binBand (int k) const noexcept
+    {
+        const double hz = (double) k * fs / N;
+        if (hz < 20.0 || hz >= 20000.0) return -1;
+        return juce::jlimit (0, kBands - 1, (int) std::floor ((double) kBands * std::log (hz / 20.0) / std::log (1000.0)));
+    }
+
+    double fs = 48000.0;
+    int q = normal, nch = 2, N = 1024, hop = 256, order = 10, latency = 1024, pos = 768, dryPos = 0;
+    std::unique_ptr<juce::dsp::FFT> fft;
+    std::vector<float> win, binPos;
+    std::vector<float> inBuf[2], ola[2], outHop[2], dry[2];
+    std::array<std::vector<float>, 2> work;
+    SpectralAnalysis analysis[2];
+    TargetEngine target[2];
+    CorrectionEngine correction[2];
+    SquashEngine squash[2];
+    MinPhaseEq eq[2];
+    std::array<float, kBands> gainS[2] {};
+    Settings settings;
+    float frameSec = 0.005f, smoothA = 0.001f, lvlA = 0.0001f;
+    float inS = 1, trimS = 1, outS = 1, mixS = 1, byS = 0, deltaS = 0;
+    double inMs = 1e-8, wetMs = 1e-8;
+    bool first = true;
+};
+} // namespace aether
