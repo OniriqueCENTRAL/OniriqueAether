@@ -59,6 +59,7 @@ public:
             // les détails juste sous le niveau du moment (pas le silence : au plus 15 dB dessous)
             if (x < -2.0f && x > -15.0f)
                 g += q * std::min (4.0f, 0.3f * (-2.0f - x)) * std::clamp ((x + 15.0f) / 5.0f, 0.0f, 1.0f);
+            if (hz > 4000.0f) g = std::max (g, -1.0f);   // les S sont déjà tenus par la correction : le squash ne les écrase pas en plus
             gain[(size_t) b] = std::clamp (g, -9.0f, 4.0f) * present;
             mSum += (double) weight[(size_t) b] * std::abs (gain[(size_t) b]); mW += weight[(size_t) b];
         }

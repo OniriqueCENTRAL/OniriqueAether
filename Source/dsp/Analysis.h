@@ -38,13 +38,14 @@ public:
         slowUp = (float) (1.0 - std::exp (-frameSec / 0.40));
         slowDown = (float) (1.0 - std::exp (-frameSec / 1.50));
         frameS = (float) frameSec;
+        catchC = (float) (1.0 - std::exp (-frameSec / 0.04));
         // normalisation : fenêtre racine de Hann (somme ≈ N·2/π), puissance d'un sinus d'amplitude 1 ≈ (somme/2)²
         const double wsum = (double) N * 2.0 / 3.14159265358979;
         norm = (float) (4.0 / (wsum * wsum));
         reset();
     }
 
-    void reset() noexcept { fast.fill (-120.0f); slow.fill (-120.0f); now.fill (-120.0f); tone.fill (-120.0f); }
+    void reset() noexcept { ref = -120.0f; silent = false; fast.fill (-120.0f); slow.fill (-120.0f); now.fill (-120.0f); tone.fill (-120.0f); }
 
     void setTimes (float attackMs, float releaseMs) noexcept
     {
@@ -69,6 +70,14 @@ public:
     /** met à jour les enveloppes à partir des énergies de la trame (moyenne des canaux) */
     void update (const std::array<double, kBands>& power, double channels) noexcept
     {
+        // SILENCE (pause du DAW, blanc entre deux phrases) : l'analyse est GELÉE. Sinon les enveloppes retomberaient
+        // vers le silence et, à la reprise, toute la voix paraîtrait « trop forte » d'un coup (écrasée, puis rétablie).
+        double tot = 0;
+        for (int b = 0; b < kBands; ++b) tot += power[(size_t) b] / std::max (1.0, channels);
+        const float lvl = 10.0f * std::log10 ((float) tot * norm + 1.0e-13f);
+        ref = lvl > ref ? lvl : ref - frameS * 1.0f;            // la référence redescend de 1 dB par seconde
+        silent = lvl < std::max (-80.0f, ref - 40.0f);
+        if (silent) return;
         for (int b = 0; b < kBands; ++b)
         {
             const float db = 10.0f * std::log10 ((float) (power[(size_t) b] / std::max (1.0, channels)) * norm + 1.0e-13f);
@@ -78,18 +87,20 @@ public:
             float& s = slow[(size_t) b];
             s += (db > s ? slowUp : slowDown) * (db - s);
             float& t = tone[(size_t) b];
-            t += (t < -119.0f ? 1.0f : toneC) * (db - t);
+            // une bande très en dessous du son du moment le rattrape vite (pas de faux « jaillissement »)
+            t += (t < -119.0f ? 1.0f : (db - t > 12.0f ? std::max (toneC, catchC) : toneC)) * (db - t);
         }
     }
 
     void updatePower (const std::array<double, kBands>& power) noexcept { update (power, 1.0); }
 
     std::array<float, kBands> fast {}, slow {}, now {}, tone {};
+    bool silent = false;   // trame de silence : rien n'a été mis à jour
 
 private:
     int N = 1024;
     std::vector<int> binBand;
     int nearest[kBands] {};
-    float atk = 0.3f, rel = 0.05f, toneC = 0.02f, slowUp = 0.01f, slowDown = 0.003f, frameS = 0.005f, norm = 1.0f;
+    float atk = 0.3f, rel = 0.05f, toneC = 0.02f, slowUp = 0.01f, slowDown = 0.003f, frameS = 0.005f, norm = 1.0f, catchC = 0.1f, ref = -120.0f;
 };
 } // namespace aether

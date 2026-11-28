@@ -66,11 +66,12 @@ public:
             if (hz > 2500.0f)
             {
                 const float crest = (fast[(size_t) b] - tone[(size_t) b]) - std::max (0.0f, bodyJump);   // l'aigu bondit SEUL
-                const float k = std::clamp ((crest - 4.0f) / 4.0f, 0.0f, 1.0f);
+                const float k = std::clamp ((crest - 6.0f) / 5.0f, 0.0f, 1.0f);
                 burst = k;
-                boost *= 1.0f - k;
-                tonePart *= toneOffset[(size_t) b] > 0.0f ? 1.0f - 0.7f * k : 1.0f;
-                sib = std::min (9.0f, 0.8f * std::max (0.0f, crest - 5.0f)) * present;
+                boost *= 1.0f - 0.4f * k;
+                cut *= 1.0f - 0.85f * k;   // pendant un S, l'aigu monte : ce n'est pas un défaut de tonalité, on ne le coupe pas
+                tonePart *= toneOffset[(size_t) b] > 0.0f ? 1.0f - 0.4f * k : 1.0f;
+                sib = std::min (3.0f, 0.3f * std::max (0.0f, crest - 8.0f)) * present;   // juste le pic : le S reste un S
             }
             g[(size_t) b] = A * (cut + boost - 0.6f * res + tonePart);
             // le POLI qui monte avec AMOUNT (4 à 10) : moins de boue vers 280 Hz, du croustillant vers 5 kHz, de l'air au-dessus
@@ -80,10 +81,10 @@ public:
                 const float x = bandOct (b);
                 auto gs = [x] (float c, float s) { return std::exp (-0.5f * (x - c) * (x - c) / (s * s)); };
                 float pol = 2.5f / (1.0f + std::exp (-(x - 3.0f) / 0.35f)) - 1.5f * gs (-1.84f, 0.5f) + 0.8f * gs (2.32f, 0.4f);
-                if (pol > 0.0f) pol *= present * (1.0f - 0.8f * burst);
+                if (pol > 0.0f) pol *= present * (1.0f - 0.5f * burst);
                 g[(size_t) b] += polish * pol;
             }
-            hiss[(size_t) b] = std::sqrt (A) * sib;   // hors recentrage : une sifflante tenue ne remonte pas le reste
+            hiss[(size_t) b] = std::min (1.0f, A) * sib;   // hors recentrage : une sifflante tenue ne remonte pas le reste
         }
         // sonie neutre : la correction est recentrée (70 %) sur sa moyenne pondérée par l'oreille et la présence
         double gn = 0, gd = 0;

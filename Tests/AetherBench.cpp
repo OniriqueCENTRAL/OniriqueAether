@@ -83,6 +83,35 @@ int main (int argc, char** argv)
         juce::AudioFormatManager fm; fm.registerBasicFormats();
         std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (juce::File (juce::String::fromUTF8 (argv[2]))));
         if (! rd) { std::printf ("fichier illisible\n"); return 1; }
+        if (juce::String (argv[3]) == "pause" && argc > 4)
+        {
+            // la REPRISE après une pause : la même phrase jouée d'un trait, ou après 8 s de silence ; l'écart (dB) par
+            // tranche de 100 ms au début de la reprise. 0 = la reprise sonne comme si on n'avait jamais arrêté.
+            juce::AudioBuffer<float> src (2, (int) rd->lengthInSamples);
+            rd->read (&src, 0, src.getNumSamples(), 0, true, true);
+            const double fs = rd->sampleRate;
+            const int seg = std::min (src.getNumSamples(), (int) (6 * fs)), gap = (int) (8 * fs);
+            juce::AudioBuffer<float> a (2, 2 * seg), b (2, 2 * seg + gap);
+            a.clear(); b.clear();
+            for (int c = 0; c < 2; ++c) { a.copyFrom (c, 0, src, c, 0, seg); a.copyFrom (c, seg, src, c, 0, seg); b.copyFrom (c, 0, src, c, 0, seg); b.copyFrom (c, seg + gap, src, c, 0, seg); }
+            Settings s; s.amount = (float) std::atof (argv[4]);
+            Engine ea; ea.prepare (fs, normal, 2); run (ea, s, a);
+            Engine eb; eb.prepare (fs, normal, 2); run (eb, s, b);
+            const int lat = ea.getLatency(), w = (int) (fs * 0.1);
+            std::printf ("AMOUNT %4.1f  reprise après 8 s de pause, écart par 100 ms :", s.amount);
+            double worst = 0;
+            for (int k = 0; k < 15; ++k)
+            {
+                const int o = k * w + lat;
+                const double ra = rmsDb (a, seg + o, seg + o + w), ri = rmsDb (src, k * w, k * w + w);
+                if (ri < -70) { std::printf ("   ."); continue; }
+                const double d = rmsDb (b, seg + gap + o, seg + gap + o + w) - ra;
+                worst = std::max (worst, std::abs (d));
+                std::printf (" %+.1f", d);
+            }
+            std::printf ("   (pire %.1f dB)\n", worst);
+            return 0;
+        }
         if (juce::String (argv[3]) == "life")
         {
             // la VIE de la voix : ce qui bouge d'une trame à l'autre (niveau des syllabes, forme du spectre), sortie / entrée.
@@ -147,6 +176,12 @@ int main (int argc, char** argv)
                 {
                     const int t = third (hz) - t0;
                     std::printf (" %+.1f", (mo[(size_t) t] - mi[(size_t) t]) / on.size());
+                }
+                {
+                    // crêtes : entrée / sortie (dBFS) et part des échantillons au-dessus de 0 dBFS (ce qui clippe dans le DAW)
+                    float pi = src.getMagnitude (0, src.getNumSamples()), po = 0; long over = 0, tot = 0;
+                    for (int c = 0; c < 2; ++c) for (int i = lat; i < b.getNumSamples(); ++i) { const float v = std::abs (b.getSample (c, i)); po = std::max (po, v); over += v > 1.0f; ++tot; }
+                    std::printf ("   crête %+.1f -> %+.1f dBFS (%.3f %% > 0 dBFS)", 20 * std::log10 (pi), 20 * std::log10 (po), 100.0 * over / tot);
                 }
                 // micro-dynamique : le relief À L'INTÉRIEUR des syllabes (niveau par 5 ms autour de sa moyenne sur 100 ms),
                 // sortie / entrée ; ce qu'on entend comme « écrasé » quand il baisse

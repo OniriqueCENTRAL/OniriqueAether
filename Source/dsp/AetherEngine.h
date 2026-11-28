@@ -91,6 +91,12 @@ public:
         frameSec = (float) hop / (float) fs;
         smoothA = (float) (1.0 - std::exp (-1.0 / (0.03 * fs)));
         lvlA = (float) (1.0 - std::exp (-1.0 / (3.0 * fs)));
+        dEnvA = (float) (1.0 - std::exp (-1.0 / (0.010 * fs)));
+        dRefA = (float) (1.0 - std::exp (-1.0 / (1.5 * fs)));
+        dAtk = (float) (1.0 - std::exp (-1.0 / (0.004 * fs)));
+        dRel = (float) (1.0 - std::exp (-1.0 / (0.180 * fs)));
+        dLpA = (float) (1.0 - std::exp (-2.0 * juce::MathConstants<double>::pi * 2500.0 / fs)); dLp = 0.0f; dBody[0] = dBody[1] = 0.0f;
+        dEnv = dRef = 0.0; dGr = 0.0f; dDc[0] = dDc[1] = 0.0f; densS = 0.0f;
         inMs = wetMs = 1.0e-8;
         mixS = 1.0f; outS = 1.0f; byS = 0.0f; deltaS = 0.0f; trimS = 1.0f; inS = 1.0f;
         first = true;
@@ -113,6 +119,8 @@ public:
 
         for (int c = 0; c < 2; ++c) analysis[c].setTimes (attackMs (s.attack), releaseMs (s.release));
         const float inT = dbToGain (s.inputDb), trimT = dbToGain (s.wetTrimDb), outT = dbToGain (s.outputDb);
+        // DENSITÉ (AMOUNT 6 à 10) : une compression très transparente et quelques harmoniques, à la place d'un écrasement
+        const float densT = juce::jlimit (0.0f, 1.0f, (s.amount - 6.0f) / 4.0f);
         const float mixT = juce::jlimit (0.0f, 1.0f, s.mix), byT = s.bypass ? 1.0f : 0.0f, deltaT = s.delta ? 1.0f : 0.0f;
         if (first) { inS = inT; trimS = trimT; outS = outT; mixS = mixT; byS = byT; deltaS = deltaT; first = false; }
         // écoute de bande : le son traité, réduit à la zone que le contrôle de ton touche le plus (passe-bas pour LOW,
@@ -160,6 +168,43 @@ public:
             float wl = y0, wr = y1;
             if (stereoIn && mode == midSide) { wl = y0 + y1; wr = y0 - y1; }
             wl *= trimS; wr *= trimS;
+            // 6b. DENSITÉ : tout est mesuré par rapport au niveau moyen de la voix (une voix forte ou faible est traitée pareil)
+            densS += smoothA * (densT - densS);
+            {
+                // le détecteur écoute le corps de la voix (sous ~2,5 kHz) : un S ne fait pas baisser toute la voix
+                dLp += dLpA * (0.5f * (wl + wr) - dLp);
+                const double e = (double) dLp * dLp;
+                dEnv += dEnvA * (e - dEnv);
+                if (dRef <= 0.0) { if (dEnv > 1.0e-9) dRef = dEnv; }
+                else if (dEnv > dRef * 1.0e-3) dRef += dRefA * (dEnv - dRef);   // le niveau de la voix, pas des silences
+                if (densS > 0.001f && dRef > 1.0e-12)
+                {
+                    // compression douce : seuls les moments 2 dB au-dessus du niveau moyen, 1,6:1 au plus, genou de 8 dB
+                    const float over = 10.0f * (float) std::log10 ((dEnv + 1e-20) / dRef) - 2.0f;
+                    constexpr float knee = 8.0f;
+                    const float ov = over < -knee * 0.5f ? 0.0f : (over < knee * 0.5f ? (over + knee * 0.5f) * (over + knee * 0.5f) / (2.0f * knee) : over);
+                    const float gr = -(1.0f - 1.0f / 1.6f) * ov * densS;
+                    dGr += (gr < dGr ? dAtk : dRel) * (gr - dGr);
+                    const float cg = dbToGain (dGr);
+                    // harmoniques : une saturation douce (un peu asymétrique, des paires et des impaires) en parallèle, sur le
+                    // corps de la voix seulement (sous ~3 kHz) : ses harmoniques montent dans l'aigu, les S n'y passent pas
+                    const float d = juce::jlimit (0.05f, 400.0f, 0.35f / (float) std::sqrt (dRef));
+                    constexpr float bias = 0.12f;
+                    const float tb = std::tanh (bias), slope = 1.0f - tb * tb;
+                    const float h = 0.28f * densS;
+                    float* ch[2] = { &wl, &wr };
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        const float x = *ch[c] * cg;
+                        dBody[c] += dLpA * (x - dBody[c]);
+                        const float xb = dBody[c];
+                        const float sat = (std::tanh (xb * d + bias) - tb) / (d * slope);
+                        float diff = sat - xb;
+                        dDc[c] += 0.0005f * (diff - dDc[c]);
+                        *ch[c] = x + h * (diff - dDc[c]);
+                    }
+                }
+            }
             wetMs += lvlA * (0.5 * ((double) wl * wl + (double) wr * wr) - wetMs);
             // 7. sortie : DELTA (ce que le traitement change), MIX, OUTPUT, BYPASS
             const float dgl = dl * inS, dgr = dr * inS;
@@ -243,6 +288,7 @@ private:
             }
             auto& an = analysis[g];
             an.updatePower (p);
+            if (an.silent) continue;   // silence : la courbe reste où elle est, la reprise repart du même son
             target[g].compute (an.slow, wz, settings.tones);
             correction[g].compute (an.fast, an.tone, an.slow, target[g].target, target[g].toneOffset, target[g].weight, a01, polish);
             squash[g].compute (an.fast, an.tone, an.slow, target[g].weight, sq, settings.squashCal);
@@ -332,6 +378,9 @@ private:
     float makeup[2] { 0.0f, 0.0f };
     Settings settings;
     float frameSec = 0.005f, smoothA = 0.001f, lvlA = 0.0001f;
+    double dEnv = 0.0, dRef = 0.0;
+    float dLp = 0.0f, dLpA = 0.3f, dBody[2] { 0.0f, 0.0f };
+    float dEnvA = 0.002f, dRefA = 0.00001f, dAtk = 0.005f, dRel = 0.0001f, dGr = 0.0f, dDc[2] { 0.0f, 0.0f }, densS = 0.0f;
     float inS = 1, trimS = 1, outS = 1, mixS = 1, byS = 0, deltaS = 0;
     double inMs = 1e-8, wetMs = 1e-8;
     onirique::Biquad lisF[2];
