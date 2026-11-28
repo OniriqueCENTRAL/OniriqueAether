@@ -83,6 +83,106 @@ int main (int argc, char** argv)
         juce::AudioFormatManager fm; fm.registerBasicFormats();
         std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (juce::File (juce::String::fromUTF8 (argv[2]))));
         if (! rd) { std::printf ("fichier illisible\n"); return 1; }
+        if (juce::String (argv[3]) == "life")
+        {
+            // la VIE de la voix : ce qui bouge d'une trame à l'autre (niveau des syllabes, forme du spectre), sortie / entrée.
+            // 1,00 = mouvement intact ; en dessous, le traitement aplatit.
+            juce::AudioBuffer<float> src (2, (int) rd->lengthInSamples);
+            rd->read (&src, 0, src.getNumSamples(), 0, true, true);
+            const double fs = rd->sampleRate;
+            for (int ai = 4; ai < argc; ai += 5)
+            {
+                Engine e; e.prepare (fs, normal, 2);
+                Settings s; s.amount = (float) std::atof (argv[ai]);
+                for (int k = 0; k < 4; ++k) s.tones[k].level = ai + 1 + k < argc ? (float) std::atof (argv[ai + 1 + k]) : 0.0f;
+                juce::AudioBuffer<float> b (src);
+                run (e, s, b);
+                const int lat = e.getLatency();
+                constexpr int order = 10, N = 1 << order;
+                juce::dsp::FFT fft (order);
+                const int t0 = third (150.0f), t1 = third (10000.0f), nt = t1 - t0 + 1;
+                auto frames = [&] (const juce::AudioBuffer<float>& x, int off)
+                {
+                    std::vector<std::vector<float>> out;
+                    std::vector<float> buf (2 * N);
+                    for (int st = off + (int) fs; st + N <= x.getNumSamples(); st += N / 2)
+                    {
+                        for (int i = 0; i < N; ++i) buf[(size_t) i] = 0.5f * (x.getSample (0, st + i) + x.getSample (1, st + i)) * (0.5f - 0.5f * std::cos (6.2831853f * i / (N - 1)));
+                        std::fill (buf.begin() + N, buf.end(), 0.0f);
+                        fft.performFrequencyOnlyForwardTransform (buf.data());
+                        std::vector<float> e3 ((size_t) nt + 1, 1e-12f);
+                        for (int k = 1; k < N / 2; ++k)
+                        {
+                            const int t = third ((float) (k * fs / N)) - t0;
+                            if (t >= 0 && t < nt) e3[(size_t) t] += buf[(size_t) k] * buf[(size_t) k];
+                        }
+                        double tot = 0; for (int t = 0; t < nt; ++t) tot += e3[(size_t) t];
+                        e3[(size_t) nt] = (float) tot;
+                        for (auto& v : e3) v = 10.0f * std::log10 (v);
+                        out.push_back (e3);
+                    }
+                    return out;
+                };
+                const auto fi = frames (src, 0), fo = frames (b, lat);
+                const size_t nf = std::min (fi.size(), fo.size());
+                float top = -300; for (size_t f = 0; f < nf; ++f) top = std::max (top, fi[f][(size_t) nt]);
+                // trames chantées / parlées seulement (à moins de 30 dB du maximum)
+                std::vector<size_t> on; for (size_t f = 0; f < nf; ++f) if (fi[f][(size_t) nt] > top - 30) on.push_back (f);
+                auto sd = [&] (auto get) { double m = 0, q = 0; for (auto f : on) { const double v = get (f); m += v; q += v * v; } m /= on.size(); return std::sqrt (std::max (0.0, q / on.size() - m * m)); };
+                const double lvl = sd ([&] (size_t f) { return (double) fo[f][(size_t) nt]; }) / sd ([&] (size_t f) { return (double) fi[f][(size_t) nt]; });
+                double shapeIn = 0, shapeOut = 0;
+                std::vector<double> mi ((size_t) nt, 0), mo ((size_t) nt, 0);
+                for (int t = 0; t < nt; ++t)
+                {
+                    shapeIn += sd ([&] (size_t f) { return (double) (fi[f][(size_t) t] - fi[f][(size_t) nt]); });
+                    shapeOut += sd ([&] (size_t f) { return (double) (fo[f][(size_t) t] - fo[f][(size_t) nt]); });
+                    for (auto f : on) { mi[(size_t) t] += fi[f][(size_t) t]; mo[(size_t) t] += fo[f][(size_t) t]; }
+                }
+                std::printf ("AMOUNT %4.1f  tons %+.0f %+.0f %+.0f %+.0f   niveau des syllabes %.2f   mouvement du spectre %.2f   dB par zone 150 300 600 1k2 2k5 5k 10k :",
+                             s.amount, s.tones[0].level, s.tones[1].level, s.tones[2].level, s.tones[3].level, lvl, shapeOut / shapeIn);
+                for (float hz : { 150.0f, 300.0f, 600.0f, 1200.0f, 2500.0f, 5000.0f, 10000.0f })
+                {
+                    const int t = third (hz) - t0;
+                    std::printf (" %+.1f", (mo[(size_t) t] - mi[(size_t) t]) / on.size());
+                }
+                // sifflantes : les crêtes (2 % les plus fortes) de 5-10 kHz, comparées à ce que devient l'aigu habituel (médiane)
+                {
+                    const int ta = third (5000.0f) - t0, tb = third (10000.0f) - t0;
+                    std::vector<double> hi, ho;
+                    for (auto f : on) { double a = 0, c = 0; for (int t = ta; t <= tb; ++t) { a += std::pow (10.0, fi[f][(size_t) t] / 10); c += std::pow (10.0, fo[f][(size_t) t] / 10); } hi.push_back (10 * std::log10 (a)); ho.push_back (10 * std::log10 (c)); }
+                    auto pct = [] (std::vector<double> v, double p) { std::sort (v.begin(), v.end()); return v[(size_t) (p * (v.size() - 1))]; };
+                    std::printf ("   sifflantes %+.1f dB (aigu habituel %+.1f)", (pct (ho, 0.98) - pct (hi, 0.98)), pct (ho, 0.5) - pct (hi, 0.5));
+                }
+                std::printf ("\n");
+            }
+            return 0;
+        }
+        if (juce::String (argv[3]) == "diag")
+        {
+            // moyenne, bande par bande, de l'entrée, de la cible, de la correction totale et de la part du squash
+            juce::AudioBuffer<float> src (2, (int) rd->lengthInSamples);
+            rd->read (&src, 0, src.getNumSamples(), 0, true, true);
+            Engine e; e.prepare (rd->sampleRate, normal, 2);
+            Settings s; s.amount = argc > 4 ? (float) std::atof (argv[4]) : 6.0f;
+            for (int k = 0; k < 4; ++k) s.tones[k].level = argc > 5 + k ? (float) std::atof (argv[5 + k]) : 0.0f;
+            Display d;
+            std::array<double, kBands> si {}, st {}, sg {}, sq {}; int cnt = 0;
+            for (int i = 0; i < src.getNumSamples(); i += 512)
+            {
+                const int k = std::min (512, src.getNumSamples() - i);
+                juce::AudioBuffer<float> v (src.getArrayOfWritePointers(), 2, i, k);
+                e.process (v, s, d);
+                if (i > (int) rd->sampleRate)
+                {
+                    for (int b = 0; b < kBands; ++b) { si[(size_t) b] += d.input[(size_t) b]; st[(size_t) b] += d.target[(size_t) b]; sg[(size_t) b] += d.gain[(size_t) b]; sq[(size_t) b] += d.squash[(size_t) b]; }
+                    ++cnt;
+                }
+            }
+            std::printf ("bande    Hz     entrée  cible  correction  squash\n");
+            for (int b = 0; b < kBands; ++b)
+                std::printf ("%2d %8.0f  %6.1f %6.1f   %+6.1f    %+6.1f\n", b, bandHz (b), si[(size_t) b] / cnt, st[(size_t) b] / cnt, sg[(size_t) b] / cnt, sq[(size_t) b] / cnt);
+            return 0;
+        }
         juce::AudioBuffer<float> src (2, (int) rd->lengthInSamples);
         rd->read (&src, 0, src.getNumSamples(), 0, true, true);
         const juce::File dir (juce::String::fromUTF8 (argv[3])); dir.createDirectory();
@@ -147,7 +247,7 @@ int main (int argc, char** argv)
             auto rel = [] (const std::vector<double>& v, int i) { double m = 0; for (int k = 8; k < 27; ++k) m += v[(size_t) k]; return v[(size_t) i] - m / 19; };
             const double before = rel (a, third (300)), after = rel (b, third (300));
             std::printf ("  %s : bosse 300 Hz %+.1f dB -> %+.1f dB ; 3 kHz %+.1f -> %+.1f\n", q == normal ? "NORMAL" : "LOW LATENCY", before, after, rel (a, third (3000)), rel (b, third (3000)));
-            check (after < before - 3.0, "l'accumulation à 300 Hz est tenue");
+            check (after < before - 2.0, "l'accumulation à 300 Hz est tenue (sans aplatir : la grande forme du son reste)");
         }
     }
     // ---- 4. HIGH +6 : plus de brillance, niveau global presque inchangé (les contrôles sont recentrés)
@@ -199,14 +299,16 @@ int main (int argc, char** argv)
         {
             Engine e; e.prepare (fs, normal, 2);
             Settings s; s.amount = amount;
+            s.squashCal = (float) (-18.0 - rmsDb (in, (int) (fs * 0.5), (int) fs));   // comme SQUASH CAL « SET » sur le passage fort
             juce::AudioBuffer<float> out (in); run (e, s, out);
-            const int lat = e.getLatency(), hi0 = (int) (fs * 4.6) + lat, lo0 = (int) (fs * 5.1) + lat;
-            return rmsDb (out, hi0, hi0 + (int) (fs * 0.3)) - rmsDb (out, lo0, lo0 + (int) (fs * 0.3));
+            // la fin de chaque passage (après l'ATTACK et le RELEASE)
+            const int lat = e.getLatency(), hi0 = (int) (fs * 4.75) + lat, lo0 = (int) (fs * 5.25) + lat;
+            return rmsDb (out, hi0, hi0 + (int) (fs * 0.22)) - rmsDb (out, lo0, lo0 + (int) (fs * 0.22));
         };
         const double s6 = swing (6), s10 = swing (10);
         std::printf ("  écart fort / doux : AMOUNT 6 %.1f dB, AMOUNT 10 %.1f dB (au départ 18,1 dB)\n", s6, s10);
         check (std::abs (s6 - 18.06) < 1.5, "sous 7 : la dynamique est gardée (traitement indépendant du niveau)");
-        check (s10 < s6 - 4.0, "SQUASH : la dynamique se resserre");
+        check (s10 < s6 - 2.5, "SQUASH : la dynamique se resserre (de la densité, pas un écrasement)");
     }
     // ---- 7. stabilité : toutes fréquences d'échantillonnage, blocs de taille aléatoire, réglages extrêmes, M/S, L/R
     {

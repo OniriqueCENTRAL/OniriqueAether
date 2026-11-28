@@ -242,7 +242,7 @@ private:
             auto& an = analysis[g];
             an.updatePower (p);
             target[g].compute (an.slow, wz, settings.tones);
-            correction[g].compute (an.fast, an.slow, target[g].target, target[g].weight, a01);
+            correction[g].compute (an.fast, an.tone, an.slow, target[g].target, target[g].toneOffset, target[g].weight, a01);
             squash[g].compute (an.fast, an.slow, target[g].target, target[g].weight, sq, settings.squashCal);
             meter = std::max (meter, squash[g].meter);
             for (int b = 0; b < kBands; ++b)

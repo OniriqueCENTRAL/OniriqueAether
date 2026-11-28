@@ -19,7 +19,7 @@ namespace aether
 {
 struct ToneControl { float level = 0.0f, hz = 1000.0f; bool on = true; };
 
-inline float toneDb (float v) noexcept { const float a = std::min (1.0f, std::abs (v) / 10.0f); return (v < 0 ? -1.0f : 1.0f) * 12.0f * std::pow (a, 1.5f); }
+inline float toneDb (float v) noexcept { const float a = std::min (1.0f, std::abs (v) / 10.0f); return (v < 0 ? -1.0f : 1.0f) * 15.0f * std::pow (a, 1.3f); }
 
 /** forme d'un contrôle de ton (0..1) en octaves x, autour de son centre c */
 inline float toneShape (int which, float x, float c) noexcept
@@ -69,10 +69,29 @@ public:
         double num = 0, den = 0;
         for (int b = 0; b < kBands; ++b) { num += (double) wt[(size_t) b] * off[(size_t) b]; den += wt[(size_t) b]; }
         const float mean = den > 0 ? (float) (num / den) : 0.0f;
+        // la FORME NATURELLE du son : son spectre lent lissé sur ~1,5 octave. Le corps d'une voix, ses grandes zones de
+        // formants restent : ce sont elles qui font la voix. La cible n'en garde que la grande ligne, tirée en partie
+        // (35 %, ±6 dB au plus) vers l'équilibre de la pente. Ce qui s'en écarte vraiment, ce sont les accumulations
+        // étroites (le carton, une résonance de pièce ou de micro) et les trous.
+        std::array<float, kBands> nat {};
+        for (int b = 0; b < kBands; ++b)
+        {
+            double sn = 0, sd = 0;
+            for (int j = std::max (0, b - 10); j <= std::min (kBands - 1, b + 10); ++j)
+            {
+                const double pres = std::clamp ((slow[(size_t) j] - (top - 60.0f)) / 20.0f, 0.0f, 1.0f) + 1e-4;
+                const double k = std::exp (-0.5 * (j - b) * (j - b) / (3.4 * 3.4)) * pres;
+                sn += k * slow[(size_t) j]; sd += k;
+            }
+            nat[(size_t) b] = (float) (sn / sd);
+        }
         for (int b = 0; b < kBands; ++b)
         {
             toneOffset[(size_t) b] = off[(size_t) b] - mean;
-            target[(size_t) b] = a + slope * bandOct (b) + toneOffset[(size_t) b];
+            const float line = a + slope * bandOct (b);
+            // une grande zone AU-DESSUS de l'équilibre (accumulation : carton, boue) est tirée plus fort qu'un creux
+            const float pull = line < nat[(size_t) b] ? 0.55f : 0.35f;
+            target[(size_t) b] = nat[(size_t) b] + pull * std::clamp (line - nat[(size_t) b], -7.0f, 6.0f) + toneOffset[(size_t) b];
             weight[(size_t) b] = wt[(size_t) b];
         }
     }

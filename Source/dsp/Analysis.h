@@ -44,12 +44,14 @@ public:
         reset();
     }
 
-    void reset() noexcept { fast.fill (-120.0f); slow.fill (-120.0f); now.fill (-120.0f); }
+    void reset() noexcept { fast.fill (-120.0f); slow.fill (-120.0f); now.fill (-120.0f); tone.fill (-120.0f); }
 
     void setTimes (float attackMs, float releaseMs) noexcept
     {
         atk = 1.0f - std::exp (-frameS / std::max (0.001f, attackMs * 0.001f));
         rel = 1.0f - std::exp (-frameS / std::max (0.005f, releaseMs * 0.001f));
+        // le spectre « de ton » : la balance sur une syllabe ou deux, pas trame par trame (la vie de la voix reste)
+        toneC = 1.0f - std::exp (-frameS / (0.12f + 0.8f * releaseMs * 0.001f));
     }
 
     /** re, im : spectre (N/2+1 cases) d'une trame ; ajoute à `acc` (l'énergie des canaux est sommée avant analyse) */
@@ -75,17 +77,19 @@ public:
             f += (db > f ? atk : rel) * (db - f);
             float& s = slow[(size_t) b];
             s += (db > s ? slowUp : slowDown) * (db - s);
+            float& t = tone[(size_t) b];
+            t += (t < -119.0f ? 1.0f : toneC) * (db - t);
         }
     }
 
     void updatePower (const std::array<double, kBands>& power) noexcept { update (power, 1.0); }
 
-    std::array<float, kBands> fast {}, slow {}, now {};
+    std::array<float, kBands> fast {}, slow {}, now {}, tone {};
 
 private:
     int N = 1024;
     std::vector<int> binBand;
     int nearest[kBands] {};
-    float atk = 0.3f, rel = 0.05f, slowUp = 0.01f, slowDown = 0.003f, frameS = 0.005f, norm = 1.0f;
+    float atk = 0.3f, rel = 0.05f, toneC = 0.02f, slowUp = 0.01f, slowDown = 0.003f, frameS = 0.005f, norm = 1.0f;
 };
 } // namespace aether

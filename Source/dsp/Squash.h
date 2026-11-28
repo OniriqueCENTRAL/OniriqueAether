@@ -30,7 +30,7 @@ public:
         double num = 0, den = 0;
         for (int b = 0; b < kBands; ++b) { num += (double) weight[(size_t) b] * target[(size_t) b]; den += weight[(size_t) b]; }
         const float mean = den > 0 ? (float) (num / den) : 0.0f;
-        const float ratio = 1.0f + 9.0f * q, up = 1.0f + 4.0f * q;
+        const float ratio = 1.0f + 5.0f * q, up = 1.0f + 2.5f * q;   // de la densité, pas un écrasement : la voix garde sa vie
         float top = -200.0f;
         for (auto v : slow) top = std::max (top, v);
         double mSum = 0, mW = 0;
@@ -46,11 +46,11 @@ public:
                 const float over = x < knee * 0.5f ? (x + knee * 0.5f) * (x + knee * 0.5f) / (2.0f * knee) : x;
                 g -= (1.0f - 1.0f / ratio) * over;
             }
-            if (x < knee * 0.5f && x > -36.0f)   // ascendante, sauf dans le bruit de fond
+            if (x < knee * 0.5f && x > -24.0f)   // ascendante, sauf dans le bruit de fond
             {
                 const float under = x > -knee * 0.5f ? (knee * 0.5f - x) * (knee * 0.5f - x) / (2.0f * knee) : -x;
-                g += std::min (12.0f, (1.0f - 1.0f / up) * under) * std::clamp ((x + 36.0f) / 8.0f, 0.0f, 1.0f)
-                     * std::clamp ((slow[(size_t) b] - (top - 42.0f)) / 10.0f, 0.0f, 1.0f);   // jamais dans une bande presque vide
+                g += std::min (9.0f, (1.0f - 1.0f / up) * under) * std::clamp ((x + 24.0f) / 8.0f, 0.0f, 1.0f)
+                     * std::clamp ((slow[(size_t) b] - (top - 36.0f)) / 10.0f, 0.0f, 1.0f);   // jamais dans une bande presque vide
             }
             gain[(size_t) b] = q * std::clamp (g, -18.0f, 12.0f);
             mSum += (double) weight[(size_t) b] * std::abs (gain[(size_t) b]); mW += weight[(size_t) b];
